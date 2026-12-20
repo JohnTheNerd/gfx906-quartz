@@ -1,3 +1,7 @@
 build/
 logs/
 __pycache__/
+.venv/
+.quartz-local.env
+run-local.sh
+.quartz-local/
