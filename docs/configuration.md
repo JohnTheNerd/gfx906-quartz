@@ -84,9 +84,9 @@ variable is on for any value but `0`.
 | `QZ_SEARCH_RPM` | `60` | Rolling one-minute limit for the process across both interfaces. |
 | `QZ_SEARCH_CONTEXT` | off | Use Brave LLM Context for Messages instead of Web Search. |
 | `QZ_FORCE_GREEDY` | off | The server decodes every request greedily, ignoring its sampling fields (for A/B runs of clients that always sample) |
-| `QZ_DEVICES` | `0,1` | The cards to use, as HIP ordinals: two, or four with `QZ_TP=4` (`0,1,2,3`). On a machine with other GPUs the server first hides the non-gfx906 cards, so ordinals count gfx906 cards only |
+| `QZ_DEVICES` | `0,1` for TP2, `0,1,2` for TP3, `0,1,2,3` for TP4 | List distinct HIP ordinals in logical rank order. For TP3 the first card holds the larger shard. The optional hybrid relay uses the first two cards as its peer pair. |
 | `QZ_TP` | `2` | Card count, `2`, `3` or `4`; the launcher builds and selects the matching library (`make`, `make tp3`, or `make tp4`). An explicit `--tp` takes precedence. |
-| `QZ_LINK` | `auto` | How the two cards reach each other (four cards: P2P only): `auto` takes a peer pair when there is one and pinned host memory otherwise; `p2p` refuses unless the pair has peer access; `host` forces host memory and never enables peer access. Same kernels and same greedy output either way, slower over host memory |
+| `QZ_LINK` | `host` via the NemoChonk TP3 preset, otherwise `auto` | TP2 and TP3 support pinned host memory. TP3 `auto` uses P2P if all three pairs report bidirectional support and falls back to host memory otherwise. TP2 `auto` looks for a peer pair first. Forced `p2p` and TP4 require peer access on every pair. For [TP3 host transfers](../README.md#tp3-performance-without-p2p), only an explicit `QZ_NC_RELAY=hybrid` probes the first pair for peer access. |
 | `QZ_NO_PREFLIGHT` | off | Load even when the memory check says the context does not fit |
 | `QZ_NO_GRAPHS` | off | Keep the drafter (Qwen DSpine / Inkling DSpark) on direct launches even when the graph check passed and the link is p2p; the captured round's fallback path |
 | `QZ_EMB_VRAM` | off | Qwen: keep the token embedding and the DSpine codebook on every card. Off, they are one copy in pinned host memory that the cards read over PCIe (a few rows per step), which saves 1.6 GB per card |

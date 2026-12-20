@@ -8,9 +8,11 @@ commands are in the [README](../README.md), flags and environment variables in
 
 | | Item | Needed for |
 |---|---|---|
-| GPU | 2× AMD MI50/MI60 (gfx906) 32 GB, PCIe peer access recommended; or 4× with peer access on every pair (experimental, `--tp 4`) | all |
-| Toolchain | ROCm (`hipcc`, HIP runtime, rocBLAS, rocPRIM headers), a C++17 compiler. Tested on TheRock HIP 7.14 | build, run |
-| Model (`--model`) | Qwen3.8-27B or a fine-tune as Q8_0 GGUF with the nextn (MTP) block, ~28 GB; Inkling-2-Mini as Q8_0 GGUF, ~28 GB; Qwen4-35B-A3B Q8_0 as a 2-file split GGUF (model 38.2 GB + engram table 21.8 GB), passed as its first file | all |
+| GPU | AMD MI50/MI60 (gfx906) 32 GB each. Use two by default, three for NemoChonk TP3, or four with peer access on every pair. | all |
+| Toolchain | ROCm (`hipcc`, HIP runtime, rocBLAS, rocPRIM headers), GNU Make and a C++17 compiler. Tested on TheRock HIP 7.14. The TP3 benchmarks used ROCm 7.2.4. | build, run |
+| Model (`--model`) | NemoChonk Nano 95B-A7B Preview MXFP4 GGUF | TP3 |
+| Model (`--model`) | Qwen3.8-27B or a fine-tune as Q8_0 GGUF with the nextn (MTP) block, ~28 GB; Inkling-2-Mini as Q8_0 GGUF, ~28 GB; Qwen4-35B-A3B Q8_0 as a 2-file split GGUF (model 38.2 GB + engram table 21.8 GB), passed as its first file | Qwen or Inkling |
+| Projector (`--mmproj`) | Matching Pixtral BF16 GGUF | NemoChonk images |
 | Drafter (`--drafter`) | Qwen3.8: DSpine draft GGUF, ~2.1 GB. Inkling: DSpark draft GGUF, ~0.4 GB. Qwen4: DFlash2 draft GGUF (or omit to use the built-in MTP block) | speculative decode |
 | Projector (`--mmproj`) | Qwen3.8: `qwen3vl_merger` GGUF, ~0.9 GB. Inkling: `inkling2v` GGUF, ~0.6 GB. Qwen4: the Qwen4-35B-A3B `qwen3vl_merger` GGUF, ~0.9 GB | images |
 | Host RAM | Qwen4: about 25 GB free, for the 22.7 GB it pins | Qwen4 |
@@ -18,20 +20,24 @@ commands are in the [README](../README.md), flags and environment variables in
 
 ## Hardware
 
-- **Two gfx906 cards, 32 GB each, or four.** Every layer is split across the
-  cards and they write into each other's memory, so there is no single-card
-  mode. By default quartz runs on one pair (`QZ_DEVICES` picks it when more cards
-  are visible).
+- **Two cards (default).** Quartz splits the model across one pair.
+  Use `QZ_DEVICES` to select it when more GPUs are visible. A single card is unsupported.
+- **Three cards (experimental, NemoChonk only).** The [TP3 preset](../README.md#nemochonk-nano-95b-a7b-preview--mxfp4)
+  runs on three 32 GB cards with ROCm (tested with 7.2.4). All three GPUs
+  must map shared pinned host memory at the same address in host mode.
+  The preset uses this mode by default and requires no P2P links.
+  `QZ_DEVICES=2,0,1` changes the logical order. The first GPU carries the
+  largest shard. The [host relay](../README.md#tp3-performance-without-p2p)
+  uses the third GPU to sum prefill data.
 - **Four cards (experimental).** `make tp4` builds `build/tp4/libquartz.so`, and
   `--tp 4` (or `QZ_TP=4`) splits every layer four ways. Each card holds a quarter
   of the weights, which leaves room for more context. Every pair of the four must
-  have peer access: the host-memory link is two cards only, and a pair without P2P
-  refuses the start. The start checks each pair and prints a matrix of write
+  have peer access. The start checks each pair and prints a matrix of write
   bandwidth and flag round trip; the exchange is only as fast as the slowest
-  pair. Images (`--mmproj`) and Qwen4 are two cards only. It has run on a 4x MI50 machine
+  pair. TP4 does not support images (`--mmproj`). It has run on a 4x MI50 machine
   with PCIe P2P on every pair, and emulated on two cards (`QZ_VIRT=2`,
   [configuration](configuration.md#environment)).
-- **P2P is recommended, not required.** With peer access the cards write into
+- **Two-card P2P performance.** With peer access the cards write into
   each other's VRAM. Without it they exchange through pinned host memory, with the
   same arithmetic and the same greedy output, only slower: roughly 5-20 %. `QZ_LINK=auto` (the default)
   takes a peer pair when there is one and host memory otherwise; `p2p` and
@@ -47,6 +53,12 @@ commands are in the [README](../README.md), flags and environment variables in
   [Troubleshooting](troubleshooting.md#cards).
 
 ## Memory
+
+**NemoChonk TP3** shares a 1,048,576-token context across up to five
+requests by default. The optional 512K FP16 pool adds 2,016 MiB of target KV
+per card at that capacity. Allow extra space for vision and larger prefill
+chunks. The [session guide](nemochonk-sessions.md#mixed-precision-kv)
+details scratch buffers, KV storage and the on-demand host cache.
 
 The server checks before the load that the requested context fits on every
 card, and prints a per-card ledger after it (one line per GPU).
@@ -90,6 +102,9 @@ with `--mmproj` on Qwen.
 
 ## Build
 
+- `make tp3` builds `build/tp3/libquartz.so` for NemoChonk. The preset runs
+  this build automatically and needs Python 3 with venv support or a
+  `PYTHON` interpreter with Jinja2 installed.
 - `make` builds `build/bin/libquartz.so` with `hipcc`; `make tp4` builds the
   4-card library into `build/tp4`. A library runs one card count only. rocBLAS serves the
   vision encoders and Qwen4's prefill indexer. There is no cmake, no submodule and no llama.cpp tree.
@@ -104,7 +119,8 @@ with `--mmproj` on Qwen.
 ## Models
 
 See the [model matrix](adding-a-model.md#supported-architectures) for supported GGUF files.
-Use Q8_0 target and draft files and F16 projectors. Qwen4 checks its split GGUF tensor
+NemoChonk TP3 uses MXFP4 weights, built-in MTP and an optional BF16 Pixtral projector.
+For Qwen and Inkling use Q8_0 target and draft files and F16 projectors. Qwen4 checks its split GGUF tensor
 shapes and types, including the BF16 indexer and Q8_0 engram table. Inkling also checks
 each tensor's shape and type. Qwen3.8's loader rejects tensors it cannot slice.
 

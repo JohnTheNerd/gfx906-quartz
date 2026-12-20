@@ -142,23 +142,33 @@ tiers, and `QZ_NC_FP16_KV=524288` at 1M capacity to check the production fit.
 
 ### TP3 relay comparison
 
-Use three idle physical GPUs. Logical rank 2 should have its own upstream
-link. After checking direct reads and writes both ways on logical ranks 0
+Use three idle physical GPUs and stop any other model server first.
+The commands below compare two host paths and need no P2P. For a topology
+like the [published run](../docs/nemochonk-profile.md#tp3-fp32-relay-on-a-split-pcie-topology),
+put the GPU with a separate upstream link last. Run from the repository
+root in Bash with the preset's Python environment available.
+After checking direct reads and writes both ways on logical ranks 0
 and 1, you can add `hybrid` to the loop and `--hybrid` to the Python
 command. Keep `QZ_LINK=host` even for the hybrid run.
-The following build includes both gfx906 SRAM ECC variants.
+The following build includes both gfx906 SRAM ECC variants. Replace both
+paths below, or omit `--vision "$vision"` for a text-only benchmark.
 
 ```bash
+model=/path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+vision=/path/to/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf
 arch='--offload-arch=gfx906:sramecc- --offload-arch=gfx906:sramecc+'
+(
+set -e
 make -j3 tp3 ARCH="$arch"
 hipcc -O2 -std=c++17 $arch -fno-strict-aliasing -DQZ_NC=3 -Iquartz \
     -Ithird_party tests/nemochonk_tp3.cpp -lrocblas -o build/test_tp3
 for mode in 0 host; do
     QZ_TP=3 QZ_LINK=host QZ_NC_RELAY=$mode QZ_TEST_REPEATS=2 \
-        timeout 120 build/test_tp3 || break
+        timeout 120 build/test_tp3
 done
 QZ_NC_FP16_KV=524288 QZ_NC_PREFILL=2048 QZ_NC_OVERLAP=1 QZ_LOAD_THREADS=4 \
     .venv/bin/python tests/python/bench_tp3_relay.py "$model" --vision "$vision"
+)
 ```
 
 The test checks partial stripes, repeated reductions, exact FP32 addition

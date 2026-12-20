@@ -29,7 +29,9 @@ The default build uses two cards. Experimental builds support three cards for Ne
 
 ### NemoChonk Nano 95B-A7B Preview · MXFP4
 
-On three 32 GB gfx906 cards, use the TP3 preset:
+**Three 32 GB gfx906 cards can run this model without PCIe peer access (P2P).**
+Install the [build tools](docs/requirements.md#what-you-supply) and Python 3
+with venv support. Run the TP3 preset from the repository root.
 
 ```bash
 ./run-nemochonk-tp3.sh /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
@@ -38,8 +40,47 @@ On three 32 GB gfx906 cards, use the TP3 preset:
 The preset creates a repository-local `.venv` when needed, installs Jinja2, builds TP3,
 and starts the server on **127.0.0.1:8090**. Pass `--host` or `--port` to the preset for
 a different address, and set `QZ_API_KEY_FILE` before exposing it beyond your machine.
-`QZ_LINK=host` is the default for systems without peer access; set `QZ_LINK=auto` to
-probe peer access instead.
+The preset uses pinned host RAM (`QZ_LINK=host`) even if some GPUs have
+peer access. Look for `using pinned host memory for TP3 transfers` at startup.
+Set `QZ_LINK=auto` to use P2P only when all three pairs report support.
+For GPUs with different SRAM ECC modes, see the [mixed build instructions](docs/troubleshooting.md#nemochonk-tp3).
+
+#### TP3 performance without P2P
+
+These are **tuned** results on three 32 GB MI50s with ROCm 7.2.4, vision
+loaded, adaptive MTP and a 1M context capacity. One pair supported P2P,
+but these runs used host memory for every exchange.
+
+| Workload | Tokens/s | How measured |
+|---|---:|---|
+| Uncached prefill | 1,844.9 | Median of three 4,866-token prompts |
+| Retrieval prefill | 1,893.9 | One 5,911-token prompt |
+| Greedy decode | 117.97 | Three 160-token generations |
+| Sampled decode | 114.90 | Same prompts, temperature 0.7, top-k 20, top-p 0.95 |
+
+Prefill and decode were measured separately. Decode excludes the first token
+and varies with draft acceptance. The decode comparison disabled prompt
+checkpoints. The 1M figure describes capacity shared across requests.
+In [separate score checks](docs/nemochonk-fidelity.md#fp32-host-relay) at
+fixed chunk size, all 55,050,240 logits in the relay comparison and
+58,982,400 in the decode comparison matched their respective baselines bit for bit.
+
+Use this command to try the tuned settings with FP32 transfers.
+
+```bash
+QZ_LINK=host QZ_NC_RELAY=host QZ_NC_PREFILL=2048 QZ_NC_OVERLAP=1 \
+QZ_NC_TRANSFER_BITS=32 QZ_NC_FP16_KV=524288 \
+QZ_NC_DECODE_MOE=1 QZ_NC_BATCH_SAMPLE=1 \
+  ./run-nemochonk-tp3.sh /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+```
+
+Look for `TP3 FP32 relay=host` in the log. If VRAM is tight, start with the
+plain preset above. It uses 512-token chunks, Q8 target KV and no relay.
+See the [relay comparison](docs/nemochonk-profile.md#tp3-fp32-relay-on-a-split-pcie-topology),
+[decode results and hardware caveats](docs/nemochonk-profile.md#tp3-decode-and-sampling)
+and [benchmark commands](tests/README.md#tp3-relay-comparison).
+
+#### TP3 configuration
 
 The generic launcher accepts a model argument or `QZ_MODEL` and forwards additional
 server options:
@@ -55,8 +96,8 @@ or expose a network port by itself. See [configuration](docs/configuration.md).
 
 **Image input** loads automatically when `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`
 is beside the model or in `~/models`. Override discovery with
-`QZ_MMPROJ=/path/to/projector.gguf ./run-nemochonk-tp3.sh` or start text-only with
-`QZ_MMPROJ=0 ./run-nemochonk-tp3.sh`. Check `model.vision` on `/stats` after startup.
+`QZ_MMPROJ=/path/to/projector.gguf` or set `QZ_MMPROJ=0` before the launcher
+command for text only. Check `model.vision` on `/stats` after startup.
 Send base64 data URLs as `image_url` parts in chat requests.
 
 The three cards hold 5, 13 and 12 consecutive Pixtral layers. Only the image activations
@@ -67,10 +108,10 @@ The active request also uses up to 36.1 MiB per full-size image on each GPU.
 These GPU buffers stay allocated for reuse.
 
 The TP3 build splits the 16 query heads into 6/5/5 and each expert's 4096 channels into
-1408/1344/1344. The preset defaults to `QZ_LINK=host`
-for systems without peer access and `QZ_MAX_CTX=1048576`. A 512-token prefill chunk limits the
+1408/1344/1344. The preset defaults to `QZ_MAX_CTX=1048576`. A 512-token prefill chunk limits the
 pinned prefill buffers to 18 MiB across all three GPUs. Use `QZ_DEVICES=2,0,1` to change
-card order. The first card holds the larger shard. The second card sums the prefill vectors and broadcasts the result.
+card order. The first card holds the larger shard. The second card sums the
+prefill vectors by default. The optional host relay uses the third card.
 
 NemoChonk TP3 shares **1,048,576 context positions** across up to five
 requests. One request can use the entire window. Requests that need more
@@ -90,19 +131,20 @@ See the [routing benchmark](docs/nemochonk-fidelity.md) for the speed and precis
 
 **Native multi-token prediction (MTP)** is enabled by default when one stream
 is decoding. Multiple streams share a target pass with one token per stream.
-For solo decode the extra MTP layer drafts one to three tokens. The main model checks them in one pass, accepts the
-matching greedy prefix and restores the recurrent state at the first mismatch. The
+For solo decode the extra MTP layer drafts one to three tokens. The main model checks them in one pass.
+It accepts drafts that match the target's greedy or [sampled](docs/nemochonk-quality.md#experimental-sampling)
+tokens and restores the recurrent state at the first mismatch. The
 server reports `mtp` and tokens per round in the request summary. Check `model.mtp`
 in `/stats` to see whether the drafter is available.
 
-Use `QZ_NC_MTP=0 ./run-nemochonk-tp3.sh` for ordinary greedy decode and lower VRAM use. Set
+Set `QZ_NC_MTP=0` to disable drafting and lower VRAM use. Set
 `QZ_NC_MTP` to `1`, `2` or `3` for a fixed draft depth, or leave it unset to adapt.
 The draft vocabulary projection uses a Q8 copy. Verification uses the original weights.
 
 On TP3, verification converts each 3,072-wide input row once for large FP16 projections.
 The recurrent mixer shares a single conversion and GPU launch across its query, key,
 value and gate projections. These operations reuse the existing prefill scratch buffer.
-Use `QZ_NC_PACKED=0 ./run-nemochonk-tp3.sh` to compare against the previous projection and prompt
+Use `QZ_NC_PACKED=0` to compare against the previous projection and prompt
 tail paths. See [measurements and tests](docs/nemochonk-profile.md).
 
 During decode the cards exchange small vectors through two alternating
@@ -112,7 +154,7 @@ to use the same synchronization as prefill, or `QZ_NC_FAST_DECODE=0` to disable 
 The MTP layer maintains its own key and value cache during prompt processing.
 
 By default, generation can use the remaining context until a stop condition is reached.
-Set `QZ_MAX_OUTPUT=65536 ./run-nemochonk-tp3.sh` for an optional default. Client limits take precedence.
+Set `QZ_MAX_OUTPUT=65536` for an optional default. Client limits take precedence.
 Leave the web UI's `max_tokens` field blank to use the server default.
 
 To check transfers and compare decode attention against the original without loading weights,
@@ -235,8 +277,9 @@ The forward pass is described in [docs/architecture.md](docs/architecture.md#qwe
 
 ### Requirements
 
-- Two AMD MI50/MI60 32 GB cards, and ROCm. PCIe peer access (P2P) between them is
-  recommended: without it quartz runs through pinned host memory, roughly 5-20 % slower
+- ROCm and 32 GB AMD MI50/MI60 cards. The default build uses two cards.
+  [NemoChonk TP3](#nemochonk-nano-95b-a7b-preview--mxfp4) uses three.
+  Both support pinned host memory. Four-card builds require P2P on every pair.
 - A C++17 compiler, Python 3 with `jinja2`
 - The target model GGUF; optionally the draft and the vision projector
 - For Qwen4, about 25 GB of free host RAM: its engram table is pinned there
@@ -244,6 +287,9 @@ The forward pass is described in [docs/architecture.md](docs/architecture.md#qwe
 Memory per model and context is in the [requirements guide](docs/requirements.md).
 
 ### 1. Build
+
+The [TP3 preset](#nemochonk-nano-95b-a7b-preview--mxfp4) builds and starts
+NemoChonk automatically. The commands below are for the two-card build.
 
 ```bash
 make
@@ -333,6 +379,8 @@ endpoints and request fields.
 
 ## Documentation
 
+- [NemoChonk TP3 performance](docs/nemochonk-profile.md) and [benchmark commands](tests/README.md#tp3-relay-comparison)
+- [TP3 sessions and KV memory](docs/nemochonk-sessions.md), [sampling](docs/nemochonk-quality.md) and [numerical checks](docs/nemochonk-fidelity.md)
 - [Requirements](docs/requirements.md): hardware, model files, memory, toolchain
 - [Configuration](docs/configuration.md): flags and environment variables
 - [Troubleshooting](docs/troubleshooting.md): start-up failures

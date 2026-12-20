@@ -1,7 +1,7 @@
 # Adding a model
 
 quartz runs one model per process. Each architecture has its own engine written
-for that model on two MI50s: a persistent decode kernel, a batched prefill and
+for that model's tensor-parallel layout, with decode kernels, batched prefill and
 the speculative decoding that fits the model. There is no generic graph. The
 architectures share the plumbing around the engine, so a new model adds a
 directory and a few table entries and leaves the others alone.
@@ -10,6 +10,7 @@ directory and a few table entries and leaves the others alone.
 
 | `general.architecture` | Directory | Model | Features |
 |---|---|---|---|
+| `nemochonk` | `quartz/arch/nemochonk/` | NemoChonk Nano 95B-A7B Preview MXFP4 | [TP3 with or without P2P](../README.md#tp3-performance-without-p2p), native MTP, target sampling, shared KV pages and Pixtral images |
 | `qwen35` | `quartz/arch/qwen35/` | Qwen3.8-27B Q8_0 or a fine-tune, with the nextn block | TP2 (TP4 with `make tp4`), MTP and DSpine, prefix cache, `qwen3vl` images |
 | `inkling2_loop` | `quartz/arch/inkling2/` | Inkling-2-Mini Q8_0 | TP2 (TP4 with `make tp4`), DSpark, prefix cache, `inkling2v` images |
 | `qwen4exp` | `quartz/arch/qwen4/` | Qwen4-35B-A3B Q8_0 (unsloth, model + engram table as a 2-file split GGUF) | TP2 serving, greedy and seeded sampling, QSA in prefill and decode (up to 1M context as VRAM allows, default 262,144), prefix cache, MTP speculative decode (2-row verify, on by default; `QZ_QWEN4_MTP=0` off, `=3` 3 rows, experimental), DFlash2 speculative decode (`--drafter`, up to 8-row verify), `qwen3vl` images (`--mmproj`), continuous batching of up to 8 requests |

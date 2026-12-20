@@ -36,16 +36,47 @@ These lines are normal: `memory per card: …` (the memory check's estimate),
 
 ## Cards
 
-- quartz runs on two gfx906 cards with 32 GB each, or on four (experimental:
-  `make tp4`, `--tp 4`). With two cards peer access makes it faster but is not
-  required; with four every pair must have peer access, and `QZ_LINK=host` is
-  two cards only. 16 GB cards, a single card and three cards are not supported.
-- If peer access is expected but the start takes the host link, check the BIOS
+- Use 32 GB gfx906 cards. The default build uses two. Three cards require
+  NemoChonk and `make tp3` with `--tp 3`, or the [TP3 preset](../README.md#nemochonk-nano-95b-a7b-preview--mxfp4).
+  Both builds support pinned host memory. Four cards require `make tp4`,
+  `--tp 4` and P2P on every pair.
+- For TP2, if peer access is expected but the start takes the host link, check the BIOS
   (Above 4G decoding / large BAR), the IOMMU (off, or `iommu=pt` on the kernel
   command line), and the slots (both cards on the same CPU).
   `rocm-smi --showtopo` shows whether the cards reach each other.
 
 ## The link
+
+### NemoChonk TP3
+
+`using pinned host memory for TP3 transfers` is expected with the preset.
+You can run the model with zero peer links. If a forced `QZ_LINK=p2p`
+start fails with `no peer access between HIP …`, use `QZ_LINK=host`.
+The optional [tuned settings](../README.md#tp3-performance-without-p2p)
+also work entirely through host memory.
+
+- `TP3 FP32 relay=host` confirms the optional host relay is active.
+  The default `QZ_NC_RELAY=0` skips this optimization.
+- `hybrid needs peer access between the first two ranks, using host relay`
+  means the pair failed the capability check. To skip the probe, select
+  `QZ_NC_RELAY=host` directly. A positive capability check alone cannot
+  guarantee reliable peer transfers.
+- `shared mailbox unavailable, using staged copies` means the fast exchange
+  could not allocate its mailbox.
+- If the model runs out of VRAM with the tuned settings, retry the default
+  preset with `QZ_NC_FP16_KV=0`, `QZ_NC_PREFILL=512` and `QZ_NC_OVERLAP=0`.
+
+If `rocminfo` shows both `gfx906:sramecc+` and `gfx906:sramecc-`, build for
+both SRAM ECC modes. Pass the flags through GNU Make so the launcher uses
+them when it checks the build on each start. The backslash inside the quotes
+keeps both targets in one `ARCH` value.
+
+```bash
+MAKEFLAGS='ARCH=--offload-arch=gfx906:sramecc-\ --offload-arch=gfx906:sramecc+' \
+  ./run-nemochonk-tp3.sh /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+```
+
+### Two cards
 
 `QZ_LINK` picks how the cards reach each other: `auto` (the default) takes a peer
 pair when there is one and pinned host memory otherwise, `p2p` and `host` force
