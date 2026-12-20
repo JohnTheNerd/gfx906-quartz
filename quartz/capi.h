@@ -140,6 +140,14 @@ int      qz_sched_stats(qz_ctx * c, int * queued, int * running);
 // field is not wanted. 0 ok, -1 no ctx (both fields then 0).
 int      qz_kv_stats(qz_ctx * c, int * resident_tokens, int * total_ctx_tokens);
 
+// Anonymous TP3 pool counters. -1 if this engine does not use the page store.
+typedef struct qz_session_stats {
+    uint64_t max_streams, page_tokens, active_pages, shared_pages, checkpoints;
+    uint64_t host_bytes, host_budget_bytes, prefill_tokens, batch_rounds;
+    uint64_t batch_tokens, peak_batch, preemptions, spill_pages, reload_pages;
+} qz_session_stats;
+int qz_session_stats_get(qz_ctx * c, qz_session_stats * out);
+
 void     qz_destroy(qz_ctx * c);
 
 #ifdef __cplusplus

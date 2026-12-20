@@ -127,16 +127,14 @@ def main():
         check("GET /stats without a key is a 401 (the endpoint is not 404)", code == 401,
               "got %s" % code)
 
-        # Header transport keeps the key out of the log; URL transport does not. The access
-        # line prints the request line, and a request line carries a path with its query —
-        # that is the whole reason the rule says header only. Measured, not asserted.
+        # Neither credentials nor arbitrary query data belong in access logs.
         request(port, "GET", "/v1/models", {"Authorization": "Bearer %s" % "a-header-key"})
         check("a key in a header stays out of the log", "a-header-key" not in log.getvalue(),
               "the log carries the header key")
 
         request(port, "GET", "/v1/models?token=%s" % KEY)
-        check("a key in a URL does land in the log (the reason URLs are banned)",
-              KEY in log.getvalue(), "the log did not see the query key")
+        check("a key in a URL stays out of the log",
+              KEY not in log.getvalue(), "the log carries the query key")
 
         # No key configured: the server answers as it always did.
         q.Handler.key = None

@@ -673,7 +673,7 @@ static std::string decode_text(const std::string & text) {
 // The C entry points are reached through ctypes: an escaping exception would take
 // the server down with it, so each one reports the failure and returns instead.
 #define TOK_GUARD(fn, fail) \
-    catch (const std::exception & e) { fprintf(stderr, "qz_tok: %s: %s\n", fn, e.what()); return fail; } \
+    catch (const std::exception &) { fprintf(stderr, "qz_tok: %s failed\n", fn); return fail; } \
     catch (...) { fprintf(stderr, "qz_tok: %s: unknown exception\n", fn); return fail; }
 
 extern "C" {

@@ -1,5 +1,6 @@
 // C API. qz_create picks the architecture from the GGUF, the rest forwards.
 #include "arch.h"
+#include "core/nc.h"
 #include "core/devices.h"
 #include "core/env.h"
 #include "gguf.h"
@@ -13,9 +14,11 @@ struct qz_arch_entry {
     qz_ctx * (*create)(const char * path, const qz_create_opts & o);
 };
 static const qz_arch_entry qz_archs[] = {
+#if QZ_NC != 3
     { "qwen35",        qz_qwen35_create },
     { "qwen4exp",      qz_qwen4_create },
     { "inkling2_loop", qz_inkling2_create },
+#endif
     { "nemochonk",     qz_nemochonk_create },
 };
 
@@ -28,10 +31,16 @@ qz_ctx * qz_create(const char * model, int max_ctx, int slot_t, int adapt_slack)
         qz_gguf g;
         if (!g.open(model)) { fprintf(stderr, "quartz: cannot open %s\n", model); return nullptr; }
         arch = g.str("general.architecture");
+#if QZ_NC != 3
         const char * drafter = qz_env_str("QZ_DRAFTER");
         if (arch == "qwen4exp" && drafter && !qz_env_on("QZ_PLAIN") && qz_env_int("QZ_QWEN4_DFLASH2", 1) != 0) {
             if (!qz_qwen4_check_drafter(g, drafter)) return nullptr;
         }
+#endif
+    }
+    if (qz_env_int("QZ_TP", 2) != QZ_NC) {
+        fprintf(stderr, "quartz: this library requires QZ_TP=%d\n", QZ_NC);
+        return nullptr;
     }
     if (qz_dev_select()) return nullptr;
     qz_create_opts o;

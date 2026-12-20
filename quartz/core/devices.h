@@ -1,6 +1,6 @@
 // The cards the engine runs on, as HIP device ordinals. qz_dev_select() runs once before
-// any allocation. QZ_TP=2|4 is the card count (2 by default; the arch code is built for
-// one count, QZ_NC). The cards sit on QZ_TP / QZ_VIRT GPUs: QZ_DEVICES=a,b (or a,b,c,d)
+// any allocation. QZ_TP=2|3|4 is the card count (2 by default; the arch code is built for
+// one count, QZ_NC). The cards sit on QZ_TP / QZ_VIRT GPUs: QZ_DEVICES=a,b (or a,b,c or a,b,c,d)
 // when set, else devices 0, 1, ... With QZ_VIRT=2 each GPU carries two virtual cards on
 // CU-masked streams over alternate CUs (qz_card_stream), card c on GPU c % (that count);
 // this emulates 4 cards on 2 GPUs. HIP device 0
@@ -120,8 +120,8 @@ inline int qz_dev_select() {
     const char * tp = qz_env_str("QZ_TP"), * vi = qz_env_str("QZ_VIRT");
     qz_ncard = qz_env_int("QZ_TP", 2);
     qz_virt = qz_env_int("QZ_VIRT", 1);
-    if ((qz_ncard != 2 && qz_ncard != 4) || (qz_virt != 1 && qz_virt != 2) || qz_ncard / qz_virt < 2) {
-        fprintf(stderr, "quartz: QZ_TP=%s QZ_VIRT=%s: the cards are 2 or 4, on 2 or 4 GPUs (QZ_VIRT 1 or 2)\n",
+    if ((qz_ncard < 2 || qz_ncard > 4) || (qz_virt != 1 && qz_virt != 2) || qz_ncard / qz_virt < 2) {
+        fprintf(stderr, "quartz: QZ_TP=%s QZ_VIRT=%s: expected 2, 3 or 4 GPUs (QZ_VIRT=2 only for TP4)\n",
                 tp ? tp : "2", vi ? vi : "1");
         return 1;
     }
@@ -132,7 +132,7 @@ inline int qz_dev_select() {
     const int rc = qz_dev_select_gpus();
     if (rc) return rc;
     if (qz_virt > 1 && qz_link != QZ_LINK_P2P) {
-        fprintf(stderr, "quartz: QZ_VIRT=%d needs peer access between the GPUs (the host link is two cards only)\n", qz_virt);
+        fprintf(stderr, "quartz: QZ_VIRT=%d needs peer access between the GPUs\n", qz_virt);
         return 1;
     }
     int ph[QZ_NC_MAX];
@@ -146,30 +146,43 @@ inline int qz_dev_select() {
     return 0;
 }
 
-// four GPUs: QZ_DEVICES=a,b,c,d or 0,1,2,3, all gfx906, peer access between every pair
-inline int qz_dev_select4(const std::vector<hipDeviceProp_t> & p, int n) {
+// TP3 can stage through host memory. TP4 requires all pairs to support P2P.
+inline int qz_dev_select_group(const std::vector<hipDeviceProp_t> & p, int lw) {
     int d[4] = { 0, 1, 2, 3 };
-    const char * spec = qz_env_str("QZ_DEVICES");
-    const int hi = n < qz_dev_max ? n - 1 : qz_dev_max - 1;
-    if (spec && sscanf(spec, "%d,%d,%d,%d", &d[0], &d[1], &d[2], &d[3]) != 4) {
-        fprintf(stderr, "quartz: QZ_DEVICES=%s: four cards need four ordinals\n", spec);
+    if (qz_nphys == 4 && lw == 2) {
+        fprintf(stderr, "quartz: four GPUs require peer access\n");
         return 1;
     }
-    for (int i = 0; i < 4; i++) {
-        if (d[i] < 0 || d[i] > hi) { fprintf(stderr, "quartz: HIP %d is not visible (0..%d)\n", d[i], hi); qz_dev_list(p); return 1; }
-        if (!qz_dev_gfx906(p[(size_t) d[i]])) { fprintf(stderr, "quartz: HIP %d is %s, not gfx906\n", d[i], p[(size_t) d[i]].gcnArchName); return 1; }
-        for (int j = 0; j < i; j++) {
-            if (d[i] == d[j]) { fprintf(stderr, "quartz: QZ_DEVICES lists HIP %d twice\n", d[i]); return 1; }
-            if (!qz_dev_peer(d[i], d[j])) {
-                fprintf(stderr, "quartz: no peer access between HIP %d and HIP %d; four cards need it on every pair\n", d[j], d[i]);
-                qz_dev_list(p);
-                return 1;
-            }
+    if (const char * spec = qz_env_str("QZ_DEVICES")) {
+        char extra;
+        int count = qz_nphys == 3 ? sscanf(spec, "%d,%d,%d %c", &d[0], &d[1], &d[2], &extra)
+                                   : sscanf(spec, "%d,%d,%d,%d %c", &d[0], &d[1], &d[2], &d[3], &extra);
+        if (count != qz_nphys) {
+            fprintf(stderr, "quartz: QZ_DEVICES=%s: expected %d ordinals\n", spec, qz_nphys);
+            return 1;
         }
     }
-    if (qz_dev_link_want() == 2) { fprintf(stderr, "quartz: QZ_LINK=host is two cards only\n"); return 1; }
-    for (int i = 0; i < 4; i++) qz_dev[i] = d[i];
-    qz_link = QZ_LINK_P2P;
+    bool peer = lw != 2;
+    for (int i = 0; i < qz_nphys; i++) {
+        if (d[i] < 0 || d[i] >= (int) p.size() || d[i] >= qz_dev_max || !qz_dev_gfx906(p[d[i]])) {
+            fprintf(stderr, "quartz: HIP %d is not a usable gfx906 device\n", d[i]);
+            qz_dev_list(p);
+            return 1;
+        }
+        for (int j = 0; j < i; j++) {
+            if (d[i] == d[j]) { fprintf(stderr, "quartz: QZ_DEVICES lists HIP %d twice\n", d[i]); return 1; }
+            if (peer && !qz_dev_peer(d[i], d[j])) {
+                if (lw == 1 || qz_nphys == 4) {
+                    fprintf(stderr, "quartz: no peer access between HIP %d and HIP %d\n", d[j], d[i]);
+                    return 1;
+                }
+                peer = false;
+            }
+        }
+        qz_dev[i] = d[i];
+    }
+    qz_link = peer ? QZ_LINK_P2P : QZ_LINK_HOST;
+    if (!peer) fprintf(stderr, "quartz: using pinned host memory for TP3 transfers\n");
     return 0;
 }
 
@@ -192,7 +205,6 @@ inline int qz_dev_select_gpus() {
         qz_dev_list(p);
         return 1;
     }
-    if (n >= qz_nphys && qz_nphys == 4) return qz_dev_select4(p, n);
     if (n < qz_nphys) {
         const char * env = qz_dev_env();
         if (env) fprintf(stderr, "quartz: the engine needs %d GPUs, %d visible (visible set %s)\n", qz_nphys, n, env);
@@ -208,6 +220,7 @@ inline int qz_dev_select_gpus() {
     }
     const bool want_p2p = lw == 1, want_host = lw == 2;   // neither: auto, decided by what the cards give
     qz_link_auto = lw == 0;
+    if (qz_nphys >= 3) return qz_dev_select_group(p, lw);
 
     const char * spec = qz_env_str("QZ_DEVICES");
     if (spec) {                                // explicit pair wins

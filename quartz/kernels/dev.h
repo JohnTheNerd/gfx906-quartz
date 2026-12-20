@@ -53,11 +53,15 @@ __device__ __forceinline__ void qz_s_store_glc(unsigned int * p, unsigned int v)
 }
 __device__ __forceinline__ void qz_s_store2_glc(unsigned int * p0, unsigned int v0,
                                                 unsigned int * p1, unsigned int v1) {
+    // Keep the data in SGPRs even under high register pressure (ROCm 7.2.4).
+    unsigned int data;
     asm volatile(
-        "s_store_dword %0, %1, 0x0 glc\n\t"
-        "s_store_dword %2, %3, 0x0 glc\n\t"
+        "v_readfirstlane_b32 %0, %1\n\t"
+        "s_store_dword %0, %2, 0x0 glc\n\t"
+        "v_readfirstlane_b32 %0, %3\n\t"
+        "s_store_dword %0, %4, 0x0 glc\n\t"
         "s_waitcnt lgkmcnt(0)"
-        : : "s"(v0), "s"(p0), "s"(v1), "s"(p1) : "memory");
+        : "=&s"(data) : "v"(v0), "s"(p0), "v"(v1), "s"(p1) : "memory");
 }
 #endif
 

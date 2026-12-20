@@ -422,7 +422,7 @@ def summarize(out):
         tr = json.loads(path.read_text())
         for key in ("n_prompt","n_cached","n_gen"):
             counts[key] += tr.get(key,0)
-        counts["tools"] += len(tr.get("tool_calls") or [])
+        counts["tools"] += tr.get("n_tool_calls", len(tr.get("tool_calls") or []))
         counts["requests"] += 1
     waves = [json.loads(row) for row in (out/"waves.jsonl").read_text().splitlines()]
     capped = sum(len(w.get("capped",[])) for w in waves)

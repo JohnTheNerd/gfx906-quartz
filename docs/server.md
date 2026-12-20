@@ -1,9 +1,10 @@
 # Server
 
-`quartz/server/quartz_server.py` is an OpenAI-compatible HTTP server. Every
-request joins the engine's queue. Concurrent requests batch continuously: the ones
-that are decoding share their rounds, 2-3 on Qwen3.8 and up to 8 on Inkling and Qwen4,
-and a new one joins between rounds ([concurrent serving](concurrent-serving.md)).
+`quartz/server/quartz_server.py` serves OpenAI-compatible completions and
+[Anthropic Messages for Claude Code](anthropic.md). Generation requests share
+the engine's queue. [NemoChonk TP3](nemochonk-sessions.md) batches
+up to five streams. [Concurrent serving](concurrent-serving.md) covers Qwen3.8,
+Inkling and Qwen4.
 
 ## Endpoints
 
@@ -11,7 +12,10 @@ and a new one joins between rounds ([concurrent serving](concurrent-serving.md))
 |:---|:---|:---|
 | `POST` | `/v1/chat/completions` | Chat, with tools, images and streaming |
 | `POST` | `/v1/completions` | Plain text, or a list of token ids as `prompt` |
-| `GET` | `/v1/models` | The loaded model, id `quartz-<general.name>` (slugged), the same rule for every architecture |
+| `POST` | `/v1/messages` | Anthropic Messages, including `?beta=true`, client tools, SSE and optional Brave search |
+| `POST` | `/v1/messages/count_tokens` | Count the rendered local prompt without generation |
+| `GET` | `/v1/models/{id}` | Anthropic model details with the `anthropic-version` header |
+| `GET` | `/v1/models` | The loaded model's ID from `QZ_MODEL_ID` (`nemochonk-nano` via `./run.sh`), falling back to `quartz-<general.name>` (slugged) |
 | `GET` | `/health`, `/v1/health` | Liveness |
 | `GET` | `/stats` | The monitor: model, the run label, in-flight, live rates, the context window's fill, last request, totals, cards, host |
 | `GET` | `/`, `/static/<file>` | The web UI, from `quartz/server/web/` |
@@ -53,10 +57,10 @@ monitor read must never be the reason a generating model pauses.
 |:---|:---|
 | `model` | `id`, `arch`, `name`, `max_ctx`, `vision`, `dspine`. `vision` is the **live** state: true when a `--mmproj` projector is attached, true as well for an arch that carries its own encoder in at load. The projector is attached **after** the model info was read, so the load-time info snapshot alone reads false on a server that does serve pictures — the field follows the server's own attach flag, not the snapshot, and a UI has no reason to guess the capability from the model's name |
 | `run`, `trace_dir`, `trace_files` | the run label: `QZ_RUN` when set, otherwise the `QZ_TRACE` directory's name — which run produced these traces — plus the directory and its five newest files |
-| `in_flight`, `queued` | requests the engine is generating for. `queued` is `null`: the queue depth is not visible from Python and would want a scheduler accessor the server does not expose — it is answered null, not guessed |
+| `in_flight`, `queued` | Requests in progress at the server and requests waiting in the engine queue. `live.running` counts admitted work. |
 | `live` | streams held, streams decoding, decode tok/s summed, per stream, and `progress_streams` (the `--progress` printer's own count). The counters are fed from the **emit callback**: `Progress` is only fed when `--progress` is on, and it is off by default — a monitor built on it alone watches an idling engine during a full run. A prefill is in no decode window, so `prefill_tps` and `tokens_per_round` are the **last request's** values and say so |
 | `last` | the last request: prompt and generated rows, prefill and decode ms, cached rows, tokens per round, tok/s, stop reason, request id, time |
-| `ctx` | the context window's fill: `used` (rows in use), `pct` (their share of the model's ceiling), `max_ctx` (that ceiling), `streams` (per in-flight request: `prompt_n`, `gen_n`, `tokens`) and `source` — `live` while requests run (summed over the streams the engine holds), `last` for the window of the **last finished** request, `null` when no request has run. A finished request's rows move to state the Python side cannot see (the parked sequences, the page table), so a live residency number wants a scheduler accessor the server does not expose: `source` names which of the two honest readings is on the screen, and no third number is invented. In the `last` reading the window is `prompt_n + cache_n + predicted_n`: `last.prompt_n` is the llama-server convention (rows **processed**, the prefix cache's rows subtracted), and a cached row occupies the window like a freshly prefilled one |
+| `ctx` | `used` counts logical rows from live requests or the last completed request. `kv_resident` counts mapped GPU rows including reservations and inactive pages. NemoChonk TP3 provides [session and batch counters](nemochonk-sessions.md#monitoring) under `ctx.sessions`. |
 | `totals` | requests, prompt and generated rows, prefill and decode seconds, cache-hit rows, aborted, errors |
 | `gpu` | per card: busy %, VRAM used/total in MiB, `temp_c` with its `temp_label`, every reading in `temps`, `power_cap_w` and `power_input_w`. Cards are counted by the **resolved** device path — the render nodes point at the same PCI device, and walking names counts every card twice |
 | `host` | `mem_total_gb`, `mem_available_gb`, and this process's `rss_gb` (`VmRSS`), `locked_gb` (`VmLck`), `pinned_gb` (`VmPin`). The model's host footprint is **`rss_gb`** — 22,23 GB for a 35B MoE on the box this was measured on — because quartz maps its weights as ordinary file-backed pages: both lock counters read 0 there (the container's cgroup: `file 22,86 GB`, `unevictable 0`). They stay in the answer as the honest counters of locking, and 0 is the truth |
@@ -77,8 +81,8 @@ rather than a guess.
 | Field | Notes |
 |:---|:---|
 | `messages`, `prompt` | Chat messages, or text / token ids for `/v1/completions` |
-| `max_tokens`, `max_completion_tokens` | Default 4096 for chat, 16 for completions, also when null; `max_completion_tokens` wins when both are given; 0 or less is a 400. Capped by the context |
-| `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling. `temperature 0` or `top_k 1` is greedy; otherwise `top_k` must be 1..64 |
+| `max_tokens`, `max_completion_tokens` | Both endpoints use the first non-null value from `max_completion_tokens`, `max_tokens`, then `QZ_MAX_OUTPUT`. Otherwise the full remaining context is available. Requests with zero or negative limits return 400. The remaining context always bounds output. |
+| `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling. `temperature 0` or `top_k 1` selects greedy decoding. Otherwise `top_k` must be 1..64. For NemoChonk TP3, `run.sh` enables [`QZ_NC_SAMPLING=1`](nemochonk-quality.md) by default. Direct server launches default to greedy. |
 | `stop` | String or list of strings |
 | `stream` | Server-sent events, OpenAI format |
 | `tools` | Rendered by the chat template; calls come back as `tool_calls`, without `tools` the call text stays in `content` |
@@ -114,8 +118,7 @@ field, before anything is rendered or sent to the engine.
 | `prompt` | Text, a list of strings (the first one is used, noted in `quartz_note`), or token ids that are integers in `[0, vocab)` |
 | Template | A template that refuses the request (an unsupported content part, a system message that is not first, an effort it does not know) is a 400 carrying the template's message |
 
-Anything else that fails is a 500 with a short message and the traceback in the
-server log, not a dropped connection.
+Unexpected failures return a 500. The server logs the exception type and omits its message and traceback.
 
 ## Responses
 
@@ -126,11 +129,12 @@ server log, not a dropped connection.
   at `max_tokens` keeps `length` and returns only the calls that were closed; a
   half-written call stays in `content`. Each architecture parses its own format
   (`quartz/server/dialects.py`).
-- Images must be base64 `data:` URLs and need `--mmproj`; otherwise HTTP 400. A
-  request carries at most `QZ_IMG_CACHE` images (default 128), the size of the
+- Images must be base64 `data:` URLs and need a vision projector. NemoChonk TP3
+  detects the matching BF16 projector by default. A request carries at most
+  `QZ_IMG_CACHE` images (default 8 for TP3 vision and 128 elsewhere), the size of the
   engine's image cache. Its encode and its generate hold the image lock together:
   another request's encode cannot evict them, and more than that in one request is a 400. Text-only
-  requests do not wait on it. An image request is never sliced or batched.
+  requests do not wait on it. NemoChonk TP3 can batch an image request with text requests.
 - `timings` follows llama-server: tokens from the prefix cache, prompt and
   decode counts, times and speeds.
 - `usage.prompt_tokens_details.cached_tokens` is the number of prompt tokens put back
@@ -168,12 +172,21 @@ themselves, and from their templates in the GGUF:
 The template stored in the target GGUF, run with jinja2. Hugging Face
 `{% generation %}` tags are treated as plain blocks.
 
-## Traces
+## Logging and traces
 
-`QZ_TRACE=<dir>` writes one JSON file per request: the request, the rendered
-prompt, the raw output with special tokens, the token ids, and flags for
-answers that look wrong (cut short, thinking never closed, empty content,
-unparsed tool call).
+The server logs request numbers, token counts, first-token latency, prefill and decode
+rates, cache hits, context use, finish reason and available host RAM. First-token latency
+runs from submission to the first engine callback, including queue time. The elapsed time
+covers submission through engine completion. Neither includes chat rendering or tokenization.
+During supervised startup the server reports elapsed time and disk reads every 15 seconds.
+Disk reads can include libraries and exclude cached pages.
+
+`--progress N` reports ongoing decode rates every N seconds. The TP3 launcher uses
+`QZ_PROGRESS=10` by default. Set it to zero for start and finish lines only.
+
+`QZ_TRACE=<dir>` writes one JSON file per request with measurements and diagnostic flags.
+Request and response text, token IDs, tool arguments, session headers and URLs are excluded.
+Older traces may still contain private data.
 
 ```bash
 python3 quartz/server/quartz_trace.py <dir>          # list requests, * = flagged

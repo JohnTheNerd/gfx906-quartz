@@ -8,6 +8,19 @@
 
 namespace nc {
 
+constexpr int nc_page_size = 512;
+__device__ __forceinline__ int nc_physical(const int *pages, int row) {
+    return pages ? pages[row / nc_page_size] * nc_page_size + row % nc_page_size : row;
+}
+
+// One 128-half index key is 16 aligned uint4 loads.
+__global__ void k_nc_gather_index(const __half *src, __half *dst, const int *pages, int start, int rows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows*16) return;
+    const int row = nc_physical(pages, start + i/16);
+    reinterpret_cast<uint4 *>(dst)[i] = reinterpret_cast<const uint4 *>(src)[row*16 + i%16];
+}
+
 __device__ __forceinline__ float nc_bf16_to_f32(uint16_t u) {
     return __uint_as_float((uint32_t) u << 16);
 }
@@ -623,12 +636,12 @@ __global__ void __launch_bounds__(256) k_nc_gemv_f16_32(
         const float * __restrict__ A,
         const __half * __restrict__ W,
         float * __restrict__ C,
-        int K, int N, int m, float scale = 1.0f) {
+        int K, int N, int m, float scale = 1.0f, int row_stride = 0) {
     const int row = blockIdx.y;
     const int n = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     if (row >= m || n >= N) return;
-    const float * a = A + (size_t) row * K;
+    const float * a = A + (size_t) row * (row_stride ? row_stride : K);
     const __half * w = W + (size_t) n * K;
     float sum = 0.0f;
     const bool aligned = ((((uintptr_t) w | (uintptr_t) a) & 15u) == 0) && ((K & 7) == 0);
@@ -1807,7 +1820,7 @@ __global__ void k_nc_gdp_conv1d(const float * __restrict__ q_in,
                                 const float * __restrict__ conv_w,
                                 float * __restrict__ conv_hist,
                                 float * __restrict__ conv_out,
-                                int h_loc, int m) {
+                                int h_loc, int m, float * snapshots = nullptr) {
     const int d_q = h_loc * 128;
     const int d_k = 3 * h_loc * 128;
     const int d_v = 3 * h_loc * 64;
@@ -1827,9 +1840,18 @@ __global__ void k_nc_gdp_conv1d(const float * __restrict__ q_in,
         if (ch < d_q)           x = q_in[(size_t) t * d_q + ch];
         else if (ch < d_q + d_k) x = k_in[(size_t) t * d_k + (ch - d_q)];
         else                    x = v_in[(size_t) t * d_v + (ch - d_q - d_k)];
-        const float y = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
+        // Match the original gfx906 multiply/FMA order. Snapshot stores
+        // otherwise change which product clang rounds first.
+        const float pair = __builtin_fmaf(h0, w0, h1 * w1);
+        const float y = __builtin_fmaf(x, w3, __builtin_fmaf(h2, w2, pair));
         conv_out[(size_t) t * C + ch] = nc_silu(y);
         h0 = h1; h1 = h2; h2 = x;
+        if (snapshots && t + 1 < m) {
+            float * hist = snapshots + (size_t) t * 3 * C;
+            hist[ch] = h0;
+            hist[C + ch] = h1;
+            hist[2 * C + ch] = h2;
+        }
     }
     conv_hist[0 * C + ch] = h0;
     conv_hist[1 * C + ch] = h1;
@@ -1867,7 +1889,7 @@ __global__ void __launch_bounds__(256) k_nc_gdp_scan(
         int h_loc, int m,
         const float * __restrict__ gate = nullptr,
         const float * __restrict__ ssm_norm = nullptr,
-        float eps = 1e-5f) {
+        float eps = 1e-5f, float * snapshots = nullptr) {
     __shared__ float sq[128], sk[3][128], s_kv[4][64];
     const int h = blockIdx.x;
     const int wave = threadIdx.x >> 6; // 0..3
@@ -1919,6 +1941,11 @@ __global__ void __launch_bounds__(256) k_nc_gdp_scan(
             __syncthreads();
         }
 
+        if (snapshots && t + 1 < m) {
+            float * dst = snapshots + ((size_t) t * h_loc + h) * 128 * 64;
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) dst[(r0 + i) * 64 + lane] = sr[i];
+        }
         float ov = 0.0f;
         #pragma unroll
         for (int i = 0; i < 32; ++i) ov = __builtin_fmaf(sr[i], sq[r0 + i], ov);
@@ -2492,11 +2519,12 @@ __global__ void k_nc_kv_store(const float * __restrict__ K,
                               int8_t * __restrict__ kc_q8 = nullptr,
                               float * __restrict__ kc_qs = nullptr,
                               int8_t * __restrict__ vc_q8 = nullptr,
-                              float * __restrict__ vc_qs = nullptr) {
+                              float * __restrict__ vc_qs = nullptr,
+                              const int *pages = nullptr) {
     __shared__ float s_amk[4], s_amv[4], s_ami[2];
     const int row = blockIdx.x;
     if (row >= m) return;
-    const int p = (p0_d ? *p0_d : p0) + row;
+    const int p = nc_physical(pages, (p0_d ? *p0_d : p0) + row);
     const int tid = threadIdx.x;
     if (kc_q8 && kc_qs && vc_q8 && vc_qs && HD == 256 && blockDim.x == 256) {
         const float kv = K[(size_t) row * 256 + tid];
@@ -2596,7 +2624,7 @@ __global__ void __launch_bounds__(256, 3) k_nc_dsa_score_pf16(
         const float * __restrict__ iw,   // [m][4] (already scaled by 1/sqrt(512))
         const __half * __restrict__ ikc, // [max_ctx][128]
         float * __restrict__ scores,     // [m][stride]
-        int p0, int stride, int m) {
+        int p0, int stride, int m, const int *pages = nullptr) {
     __shared__ __half2 s_Q[16][4][64];   // 16 KB: pairs (d, d+64) for coalesced lane access
     __shared__ float   s_W[16][4];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
@@ -2614,7 +2642,7 @@ __global__ void __launch_bounds__(256, 3) k_nc_dsa_score_pf16(
     if (tid < nq * 4) s_W[tid >> 2][tid & 3] = iw[(size_t) q0 * 4 + tid];
     __syncthreads();
     if (p > p0 + q0 + nq - 1) return;
-    const __half * kp = ikc + (size_t) p * 128;
+    const __half * kp = ikc + (size_t) nc_physical(pages, p) * 128;
     const float k0 = __half2float(kp[lane]);
     const float k1 = __half2float(kp[lane + 64]);
     for (int r = 0; r < nq; ++r) {
@@ -2631,8 +2659,9 @@ __global__ void __launch_bounds__(256, 3) k_nc_dsa_score_pf16(
     }
 }
 
-// Fast 2-level 12-bit LDS histogram DSA Top-K selector (3 passes vs 34 passes = ~11x faster at 24k+ ctx!)
+// Two-level 12-bit LDS histogram DSA top-k selector.
 // Grid: <<<m, 512>>>
+template<bool Ordered = false>
 __global__ void __launch_bounds__(512, 2) k_nc_dsa_topk(
         const float * __restrict__ scores,
         int32_t * __restrict__ sel_idx,
@@ -2702,7 +2731,7 @@ __global__ void __launch_bounds__(512, 2) k_nc_dsa_topk(
     for (int p = tid; p < n; p += 512) {
         const uint32_t k = fkey(sc[p]);
         const uint32_t b1 = k >> 20;
-        if (b1 > cut1) {
+        if (!Ordered && b1 > cut1) {
             const uint32_t idx = atomicAdd(&s_out, 1u);
             if (idx < (uint32_t) top_k) dst[idx] = p;
         } else if (b1 == cut1) {
@@ -2713,6 +2742,46 @@ __global__ void __launch_bounds__(512, 2) k_nc_dsa_topk(
     if (rem1 == 0u || s_out >= (uint32_t) top_k) return;
     find_cut(rem1);
     const uint32_t cut2 = s_cut;
+
+    if constexpr (Ordered) {
+        // Racy scatter order changes floating-point accumulation in attention.
+        // Count matches per wave, then scatter into non-overlapping ranges.
+        // Keep the existing 24-bit threshold and resolve ties by key position.
+        const uint32_t threshold = (cut1 << 12) | cut2;
+        const int per_wave = ((n + 511) / 512) * 64;
+        const int first = wave * per_wave;
+        const int end = min(n, first + per_wave);
+        uint32_t above = 0, equal = 0;
+        for (int p = first; p < end; p += 64) {
+            const bool valid = p + lane < end;
+            const uint32_t k = valid ? fkey(sc[p + lane]) >> 8 : 0;
+            above += __popcll(__ballot(valid && k > threshold));
+            equal += __popcll(__ballot(valid && k == threshold));
+        }
+        // The histogram is dead after find_cut. Reuse it for wave totals.
+        if (lane == 0) {
+            hist[wave] = above;
+            hist[8 + wave] = equal;
+        }
+        __syncthreads();
+        uint32_t a = 0, b = (uint32_t) top_k - rem1 + s_cum;
+        for (int w = 0; w < wave; ++w) {
+            a += hist[w];
+            b += hist[8 + w];
+        }
+        const unsigned long long lower = (1ull << lane) - 1;
+        for (int p = first; p < end; p += 64) {
+            const bool valid = p + lane < end;
+            const uint32_t k = valid ? fkey(sc[p + lane]) >> 8 : 0;
+            const unsigned long long win = __ballot(valid && k > threshold);
+            const unsigned long long tie = __ballot(valid && k == threshold);
+            const uint32_t idx = k > threshold ? a + __popcll(win & lower) : b + __popcll(tie & lower);
+            if (valid && k >= threshold && idx < (uint32_t) top_k) dst[idx] = p + lane;
+            a += __popcll(win);
+            b += __popcll(tie);
+        }
+        return;
+    }
 
     // Pass 3: emit b1 == cut1 && b2 > cut2, then fill ties
     for (int p = tid; p < n; p += 512) {
@@ -2849,7 +2918,8 @@ __global__ void __launch_bounds__(64) k_nc_mqa_attn(
         const int8_t * __restrict__ kc_q8 = nullptr,
         const float * __restrict__ kc_qs = nullptr,
         const int8_t * __restrict__ vc_q8 = nullptr,
-        const float * __restrict__ vc_qs = nullptr) {
+        const float * __restrict__ vc_qs = nullptr,
+        const int *pages = nullptr) {
     const int row = blockIdx.y;
     const int h = blockIdx.x;
     const int lane = threadIdx.x; // 0..63 -> handles 4 dims: lane, lane+64, lane+128, lane+192
@@ -2872,7 +2942,7 @@ __global__ void __launch_bounds__(64) k_nc_mqa_attn(
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
     for (int i = 0; i < n_it; ++i) {
-        const int p = sparse ? srow[i] : i;
+        const int p = nc_physical(pages, sparse ? srow[i] : i);
         float dot, v0, v1, v2, v3;
         if (kc) {
             const __half * kp = kc + (size_t) p * 256;
@@ -3589,7 +3659,10 @@ __global__ void __launch_bounds__(256) k_nc_p2p_allreduce_rmsnorm_tp4(
 
 __global__ void __launch_bounds__(256) k_nc_argmax(
         const float * __restrict__ logits, int nvl, int id_off,
-        float * __restrict__ out_v, int32_t * __restrict__ out_i) {
+        float * __restrict__ out_v, int32_t * __restrict__ out_i, int stride) {
+    logits += (size_t) blockIdx.x * stride;
+    out_v += blockIdx.x;
+    out_i += blockIdx.x;
     __shared__ float sv[256];
     __shared__ int32_t si[256];
     const int tid = threadIdx.x;

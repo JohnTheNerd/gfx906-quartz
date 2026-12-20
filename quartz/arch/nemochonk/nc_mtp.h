@@ -1568,16 +1568,16 @@ __global__ __launch_bounds__(256) void k_nc_gdp_restore_snap(
         float * const * __restrict__ snap_st_ptrs,
         float * const * __restrict__ conv_hist_ptrs,
         float * const * __restrict__ snap_ch_ptrs,
-        int n_recr, int slot, int st_f4, int ch_f4) {
+        int n_recr, int slot, int st_f4, int ch_f4, size_t offset = 0) {
     const int il = blockIdx.x >> 3;
     const int sub = blockIdx.x & 7;
     if (il >= n_recr) return;
     const int tid = threadIdx.x;
-    float4 * dst_s = (float4 *) ssm_st_ptrs[il];
+    float4 * dst_s = (float4 *) (ssm_st_ptrs[il] + offset);
     const float4 * src_s = (const float4 *) (snap_st_ptrs[il] + (size_t) slot * st_f4 * 4);
     for (int i = sub * 256 + tid; i < st_f4; i += 8 * 256) dst_s[i] = src_s[i];
     if (sub == 0) {
-        float4 * dst_c = (float4 *) conv_hist_ptrs[il];
+        float4 * dst_c = (float4 *) (conv_hist_ptrs[il] + offset);
         const float4 * src_c = (const float4 *) (snap_ch_ptrs[il] + (size_t) slot * ch_f4 * 4);
         for (int i = tid; i < ch_f4; i += 256) dst_c[i] = src_c[i];
     }

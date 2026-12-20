@@ -97,6 +97,11 @@ struct qz_sched {
     std::function<bool(const qz_req &)> batchable_ctx;
     std::function<void(qz_req * const *, int)> decode_batch_ctx;
 
+    // A driver with its own admission control starts with the queue head
+    // and accepts further requests as its page budget allows.
+    bool continuous = false;
+    bool continuous_on() const { return continuous && batch_on; }
+
     qz_sched() {
         batch_on = qz_env_int("QZ_SCHED_BATCH", 1);            // 0 = off
         slog = qz_env_on("QZ_SCHED_LOG");
@@ -435,11 +440,12 @@ public:
     // the batch driver between rounds (engine thread): up to `room` queued batchable
     // requests move into the running batch, wrapped as the batch members are. Empty when
     // the arch's batch takes no joiners.
-    std::vector<qz_req *> take_joiners(int room) {
+    std::vector<qz_req *> take_joiners(int room, const std::function<bool(const qz_req &)> &fits = {}) {
         std::vector<qz_req *> out;
         std::lock_guard<std::mutex> lk(mu);
         if (!batch_on || room <= 0) return out;
         while (!queue.empty() && (int) out.size() < room && batchable_req(*queue.front())) {   // FIFO
+            if (fits && !fits(*queue.front())) break;
             const std::shared_ptr<qz_req> b = queue.front();
             queue.pop_front();
             b->state = qz_req::RUNNING;
@@ -482,14 +488,15 @@ private:
                     // max_batch() of them, contiguous from the head (FIFO: a request
                     // that cannot batch is not passed over)
                     const int mb = batch_on && max_batch_ctx ? max_batch_ctx() : 1;
-                    if (mb >= 2)
-                        while (!queue.empty() && (int) batch.size() < mb && batchable_req(*queue.front())) {
+                    const int initial = continuous_on() ? 1 : 2;
+                    if (mb >= initial)
+                        while (!queue.empty() && (int) batch.size() < (continuous_on() ? 1 : mb) && batchable_req(*queue.front())) {
                             batch.push_back(queue.front());
                             queue.pop_front();
                         }
-                    if (batch.size() < 2)   // not enough: back in their places, the head runs solo
+                    if ((int) batch.size() < initial)   // not enough: back in their places, the head runs solo
                         for (int i = (int) batch.size() - 1; i >= 0; i--) { queue.push_front(batch[i]); batch.pop_back(); }
-                    if (batch.size() >= 2) {
+                    if ((int) batch.size() >= initial) {
                         for (const auto & b : batch) {
                             b->state = qz_req::RUNNING;     // under mu: abort_id trusts this
                             curb.push_back(b);

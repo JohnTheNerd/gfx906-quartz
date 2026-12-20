@@ -20,12 +20,78 @@
 </p>
 
 quartz is a small inference engine for gfx906 (MI50/MI60 32 GB) systems.<br>
-It runs a short list of models as **Q8_0** GGUF files only (other quantisations are not supported).<br>
-It needs **two cards** (a 4-card mode, `make tp4` and `--tp 4`, is experimental).
+It runs selected **Q8_0** GGUF models and NemoChonk **MXFP4**.<br>
+The default build uses two cards. Experimental builds support three cards for NemoChonk and four cards with P2P.
 
 </div>
 
 ## Models
+
+### NemoChonk Nano 95B-A7B Preview · MXFP4
+
+Use `./run.sh /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` on three 32 GB gfx906 cards.
+Without an argument the launcher checks `~/models` first, then `/mnt/models/gguf`.
+It builds `make -j1 tp3` and serves **0.0.0.0:5001**. Anyone who can reach the port can use it
+unless you configure `QZ_API_KEY_FILE`. Set `PYTHON` to a Python 3 interpreter with Jinja2.
+
+**Image input** loads automatically when `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`
+is beside the model or in `~/models`. Override discovery with `QZ_MMPROJ=/path/to/projector.gguf ./run.sh`
+or start text-only with `QZ_MMPROJ=0 ./run.sh`. Check `model.vision` on `/stats` after startup.
+Send base64 data URLs as `image_url` parts in chat requests.
+
+The three cards hold 5, 13 and 12 consecutive Pixtral layers. Only the image activations
+cross between stages, through a 4 MiB host buffer. The full 1540 × 1540 image size
+produces 3,079 embedding rows including row separators. The launcher keeps eight
+encoded images by default (about 289 MiB of host RAM at full resolution).
+The active request also uses up to 36.1 MiB per full-size image on each GPU.
+These GPU buffers stay allocated for reuse.
+
+The TP3 build splits the 16 query heads into 6/5/5 and each expert's 4096 channels into
+1408/1344/1344. The launcher defaults to `QZ_LINK=host`
+for systems without peer access and `QZ_MAX_CTX=1048576`. A 512-token prefill chunk limits the
+pinned prefill buffers to 18 MiB across all three GPUs. Use `QZ_DEVICES=2,0,1` to change
+card order. The first card holds the larger shard. The second card sums the prefill vectors and broadcasts the result.
+
+NemoChonk TP3 shares **1,048,576 context positions** across up to five
+requests. One request can use the entire window. Requests that need more
+space wait in the queue. The [session guide](docs/nemochonk-sessions.md)
+covers prefix reuse, host memory, admission and timing. Check `live.running`,
+`queued` and `ctx.sessions` on `/stats`.
+
+TP3 keeps the MoE router in FP32 by default. With MTP loaded, this skips 297 MiB
+of FP16 buffers per card. Use `QZ_NC_ROUTER_F32=0` to restore fused FP16 prefill.
+See the [routing benchmark](docs/nemochonk-fidelity.md) for the speed and precision tradeoffs.
+
+**Native multi-token prediction (MTP)** is enabled by default when one stream
+is decoding. Multiple streams share a target pass with one token per stream.
+For solo decode the extra MTP layer drafts one to three tokens. The main model checks them in one pass, accepts the
+matching greedy prefix and restores the recurrent state at the first mismatch. The
+server reports `mtp` and tokens per round in the request summary. Check `model.mtp`
+in `/stats` to see whether the drafter is available.
+
+Use `QZ_NC_MTP=0 ./run.sh` for ordinary greedy decode and lower VRAM use. Set
+`QZ_NC_MTP` to `1`, `2` or `3` for a fixed draft depth, or leave it unset to adapt.
+The draft vocabulary projection uses a Q8 copy. Verification uses the original weights.
+
+On TP3, verification converts each 3,072-wide input row once for large FP16 projections.
+The recurrent mixer shares a single conversion and GPU launch across its query, key,
+value and gate projections. These operations reuse the existing prefill scratch buffer.
+Use `QZ_NC_PACKED=0 ./run.sh` to compare against the previous projection and prompt
+tail paths. See [measurements and tests](docs/nemochonk-profile.md).
+
+During decode the cards exchange small vectors through two alternating
+buffers in pinned host memory. Each GPU computes the same FP32 sum. Attention scores
+keys in parallel and accumulates values in the original order. Set `QZ_NC_HOST_SUM=0`
+to use the same synchronization as prefill, or `QZ_NC_FAST_DECODE=0` to disable both optimizations.
+The MTP layer maintains its own key and value cache during prompt processing.
+
+By default, generation can use the remaining context until a stop condition is reached.
+Set `QZ_MAX_OUTPUT=65536 ./run.sh` for an optional default. Client limits take precedence.
+Leave the web UI's `max_tokens` field blank to use the server default.
+
+To check transfers and compare decode attention against the original without loading weights,
+follow the compile and run commands
+in [tests/nemochonk_tp3.cpp](tests/nemochonk_tp3.cpp).
 
 <details open>
 <summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/models/qwen3.8-27b-dark.svg"><img src="docs/images/models/qwen3.8-27b-light.svg" alt="Qwen3.8-27B · Q8_0" height="25" align="middle"></picture></summary>
@@ -193,7 +259,10 @@ If it does not start, see [Troubleshooting](docs/troubleshooting.md).
 
 <br>
 
-The server logs to stderr. `QZ_TRACE` writes one JSON file per request:
+The server logs timings, token counts, cache hits, context usage and available RAM to stderr.
+The TP3 launcher reports decode progress every 10 seconds. Set `QZ_PROGRESS=0` to disable it.
+Optional `QZ_TRACE` files contain statistics and diagnostic flags only.
+
 
 ```bash
 mkdir -p logs && QZ_TRACE=logs/trace python3 quartz/server/quartz_server.py \
@@ -201,7 +270,7 @@ mkdir -p logs && QZ_TRACE=logs/trace python3 quartz/server/quartz_server.py \
 ```
 
 `python3 quartz/server/quartz_trace.py logs/trace` lists the requests;
-pass one file to see its prompt, raw output and tool calls.
+pass one file to see its timings and tool call count.
 
 </details>
 
@@ -218,7 +287,8 @@ curl http://127.0.0.1:8090/v1/chat/completions \
   }'
 ```
 
-Images (needs `--mmproj`; Qwen3.8, Inkling and Qwen4) use OpenAI content parts:
+Images use OpenAI content parts. NemoChonk TP3 discovers its projector automatically.
+For Qwen3.8, Inkling and Qwen4, pass `--mmproj` at startup.
 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions \

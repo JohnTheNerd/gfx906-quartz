@@ -1,6 +1,7 @@
 // Image encoder for Pixtral / Mistral-3+ vision projectors (NemoChonk): a 30-layer
 // pre-RMSNorm ViT with 2D interleaved RoPE, SwiGLU FFN, 2x2 unfold patch merger,
-// 2-layer GELU-tanh MLP, and per-row [IMG_BREAK] embedding insertion. Card 0 only.
+// 2-layer GELU-tanh MLP, and per-row [IMG_BREAK] embedding insertion.
+// TP3 distributes consecutive encoder layers across the selected cards.
 #pragma once
 #include <stddef.h>
 
@@ -8,7 +9,7 @@ namespace pixtral {
 
 struct qz_vision;
 
-// Loads the projector; rows come out on device 0 and nullptr means failure.
+// Loads the projector. Copy output rows from the final stage with qz_vision_copy_rows.
 qz_vision * qz_vision_load(const char * mmproj);
 // Decodes and encodes an image held in memory; returns total output token rows
 // (nx * ny + ny - 1 with [IMG_BREAK] rows, or nx * ny without), negative on error.

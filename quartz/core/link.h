@@ -1,7 +1,7 @@
 // The cross-card link. With peer access (QZ_LINK=p2p) a mailbox is uncached VRAM on the
 // owner's card and the peer reaches it directly. Without it (QZ_LINK=host) the mailbox is
 // pinned host memory instead: fine-grained and coherent, so the exchange's release stores
-// and acquire loads work on it unchanged, and both cards address it with one pointer. The
+// and acquire loads work on it unchanged, and all cards address it with one pointer. The
 // mode is resolved with the devices (core/devices.h); kernels never see the difference.
 #pragma once
 
@@ -17,7 +17,7 @@
 #include "mem.h"             // qz_dmalloc_uncached, qz_dfree, the ledger
 #include "core/xcheck.h"      // the fan-out check (check builds)
 
-// A mailbox both cards read and write, zeroed, valid on `card` and on its peer: uncached
+// A mailbox all cards read and write, zeroed, valid on `card` and on its peer: uncached
 // VRAM on the current device (a peer's stores must land in HBM, not behind this card's L2)
 // under p2p, else pinned host memory the cards map and reach over PCIe. `card` is the
 // owner's index, for the ledger and the messages.
@@ -33,18 +33,19 @@ inline hipError_t qz_xalloc(void ** p, size_t bytes, int card, const char * sub)
     hipError_t e = hipHostMalloc(&hp, bytes, fl);
     if (e != hipSuccess) return e;
     memset(hp, 0, bytes);                       // the host's own zeroing: no launch, no stream
-    // one pointer for both cards: a kernel writes the peer's mailbox through the same
-    // pointer its owner reads it with, so the two mappings must be the same address
-    void * dp[2] = { nullptr, nullptr };
+    // one pointer for all cards: a kernel writes the peer's mailbox through the same
+    // pointer its owner reads it with, so the mappings must be the same address
+    void * dp[QZ_NC_MAX] = {};
     int dev0 = 0;
     (void) hipGetDevice(&dev0);
-    for (int c = 0; c < 2 && e == hipSuccess; c++)
+    for (int c = 0; c < qz_ncard && e == hipSuccess; c++)
         if ((e = hipSetDevice(qz_dev_of(c))) == hipSuccess) e = hipHostGetDevicePointer(&dp[c], hp, 0);
     (void) hipSetDevice(dev0);
-    if (e == hipSuccess && dp[0] != dp[1]) {
+    for (int c = 1; c < qz_ncard && e == hipSuccess; ++c) {
+        if (dp[0] == dp[c]) continue;
         fprintf(stderr, "quartz: host mailbox (card %d, %zu B): HIP %d maps it at %p, HIP %d at %p; "
-                        "the two cards must address it with one pointer\n",
-                card, bytes, qz_dev_of(0), dp[0], qz_dev_of(1), dp[1]);
+                        "all cards must address it with one pointer\n",
+                card, bytes, qz_dev_of(0), dp[0], qz_dev_of(c), dp[c]);
         e = hipErrorInvalidValue;
     }
     if (e != hipSuccess) { (void) hipHostFree(hp); return e; }

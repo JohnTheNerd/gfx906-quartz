@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 
 KEY = "smoke-key-4f19e2a7"
@@ -158,13 +159,20 @@ def main():
                                         # the server asks, the engine answers null, /stats keeps null
                                         sched_stats=lambda: (None, None),
                                         kv_stats=lambda: (None, None))
-        q.Handler.model_id = "quartz-qwen4-35b-a3b"
+        with patch.dict(os.environ, QZ_MODEL_ID=""):
+            q.Handler.model_id = q.model_id(q.Handler.eng)
         q.Handler.key = KEY
 
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), q.Handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         port = httpd.server_address[1]
         auth = {"Authorization": "Bearer %s" % KEY}
+
+        with patch.dict(os.environ, QZ_MODEL_ID="nemochonk-nano"), \
+                patch.object(q.Handler, "model_id", q.model_id(q.Handler.eng)):
+            code, _, body = request(port, "GET", "/v1/models", auth)
+            check("GET /v1/models reports the configured ID verbatim",
+                  code == 200 and json.loads(body)["data"][0]["id"] == "nemochonk-nano")
 
         code, head, body = request(port, "GET", "/stats")
         check("GET /stats without a key is a 401", code == 401, "got %s" % code)

@@ -6,4 +6,4 @@
 #ifndef QZ_NC
 #define QZ_NC 2
 #endif
-static_assert(QZ_NC == 2 || QZ_NC == 4, "QZ_NC: 2 or 4 cards");
+static_assert(QZ_NC >= 2 && QZ_NC <= 4, "QZ_NC: 2, 3 or 4 cards");

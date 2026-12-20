@@ -10,6 +10,24 @@ Every flag and environment variable, with its default.
 | `ROCM_PATH` | `/opt/rocm` | Where to look for `hipcc` when it is not on `PATH` |
 | `HIPCC` | `hipcc` from `PATH` | Compiler |
 
+`make -j1 tp3` builds the three-card NemoChonk library in `build/tp3`. The launcher
+`./run.sh` selects this build. These settings control TP3 prefill, decode and verification.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `QZ_NC_BASELINE` | `0` | [Diagnostic launcher profile](nemochonk-quality.md) for `run.sh`. Disable paging, prefix caches, token reuse, MTP, fast decode and packed verification. Explicit settings win. |
+| `QZ_NC_SAMPLING` | `1` via `run.sh`, otherwise `0` | Experimental TP3 target sampling. Honor temperature, top-k, top-p, min-p and seed. Set to zero for greedy decoding. |
+| `QZ_NC_NATIVE_TURNS` | `1` via `run.sh`, otherwise `0` | Let the Nano GGUF template group OpenAI chat history directly. Set to zero for older templates that require alternating roles. Anthropic Messages always uses native grouping. |
+| `QZ_NC_BATCH` | `5` | Maximum streams in the [TP3 page pool](nemochonk-sessions.md), from 1 to 5. Use 1 for solo decode with multi-session prefix caching. |
+| `QZ_NC_CACHE_MIB` | `4096` | Budget for TP3 host checkpoint and spilled page data, in MiB. Allocated on demand and capped at 4096. Zero disables retained checkpoints. |
+| `QZ_NC_MTP` | unset | With one ready stream, adapt from one to three proposals, capped at two after 8192 tokens. Use 1, 2 or 3 for fixed depth. Zero skips loading the extra block and its cache. |
+| `QZ_NC_MTP_Q8_HEAD` | `1` | Use a Q8 vocabulary projection for drafts only. Zero uses the main FP16 projection and saves about 272 MiB per card. |
+| `QZ_NC_ROUTER_F32` | `1` | Keep the native F32 MoE router during prefill and skip its FP16 weight copies. Set to 0 for fused FP16 prefill. TP3 decode and MTP verification use F32 routing in either mode. See the [fidelity measurements](nemochonk-fidelity.md). |
+| `QZ_NC_FAST_DECODE` | `1` | Parallel attention for 64 to 2048 visible or selected keys. Zero also disables the direct host exchange and batched FP16 verification kernel. |
+| `QZ_NC_PACKED` | `1` | TP3 packs 3,072-wide activation rows once for large FP16 projections and the recurrent mixer. Small prompt tails also use the decode mailbox when available. Set to zero for the previous projection and tail paths. |
+| `QZ_NC_PACKED_GDP` | `1` | Group four recurrent projections into one launch when packing is enabled. Zero keeps separate launches for comparison. |
+| `QZ_NC_HOST_SUM` | `1` | With `QZ_LINK=host`, exchange small vectors through mapped memory and sum on each card. Set to zero to use the synchronized prefill transfers. |
+
 `make tp4` builds the 4-card library into `build/tp4` (the arch code with `-DQZ_NC=4`).
 `make tp4 XCHECK=1` builds the 4-card fan-out check into `build/tp4chk` ([testing](testing.md#four-cards-on-two-gpus)).
 `make kvq8` (and `make tp4-kvq8`) builds Qwen4 with a Q8_0 attention KV cache into `build/kvq8`
@@ -26,9 +44,9 @@ stay bit-equal to each other. A build rather than a switch so the f16 build's ke
 | `--model` | required | Target GGUF |
 | `--drafter` | unset | Draft GGUF: DSpine for Qwen3.8, DSpark for Inkling, DFlash2 for Qwen4 (`--dspine` is an alias) |
 | `--check-drafter` | off | Validate the Qwen4 target and DFlash2 draft GGUF from `--model` and `--drafter`, then exit before GPU setup. Exit code 0 means the files passed preflight. |
-| `--mmproj` | unset | Vision projector (`qwen3vl_merger` for Qwen, `inkling2v` for Inkling); enables image input |
-| `--lib` | `build/bin/libquartz.so` | Engine library; with `--tp 4`, `build/tp4/libquartz.so` |
-| `--tp` | `2` (or `QZ_TP`) | Cards in tensor parallel: `2`, or `4` (experimental; needs `make tp4` and P2P on every pair, no `--mmproj`). Qwen4 runs 4 cards as two TP2 pairs in a pipeline (cards 0,1 layers 0-19, cards 2,3 layers 20-39 + head + MTP), plain or MTP only (no `--drafter`); not yet validated on four physical GPUs |
+| `--mmproj` | auto on TP3, otherwise unset | TP3 looks for the matching NemoChonk BF16 Pixtral GGUF next to the MXFP4 model, then in `~/models`. Set `QZ_MMPROJ` for `run.sh` to a path or `0` to disable vision. Other models use an explicit projector path. |
+| `--lib` | `build/bin/libquartz.so` | The three- and four-card builds use `build/tp3/libquartz.so` and `build/tp4/libquartz.so` respectively. |
+| `--tp` | `2` (or `QZ_TP`) | Cards in tensor parallel include `2`, `3` (NemoChonk only) and `4` (experimental; needs `make tp4` and P2P on every pair, no `--mmproj`). Qwen4 runs 4 cards as two TP2 pairs in a pipeline (cards 0,1 layers 0-19, cards 2,3 layers 20-39 + head + MTP), plain or MTP only (no `--drafter`); not yet validated on four physical GPUs |
 | `--host`, `--port` | `127.0.0.1`, `8090` | Bind address; with a key set (`QZ_API_KEY_FILE` below) every endpoint but `/health` asks for it |
 | `--max-ctx` | `262144` | Context length, at least 1024. Memory per context is in [requirements](requirements.md#memory) |
 | `--temp` | `1.0` (Inkling: `0.6`) | Default temperature; 0 is greedy |
@@ -45,6 +63,15 @@ variable is on for any value but `0`.
 |---|---|---|
 | `QZ_API_KEY_FILE` | unset | Path of a file holding one access key (`chmod 600`). Once a key is set, every endpoint but `/health` and `/v1/health` answers 401 unless the request carries `Authorization: Bearer <key>` (or `X-API-Key`). The file is the shape a key on a shared machine should take: it can be readable by no one else, while an environment is readable through `/proc` by whoever can read the process |
 | `QZ_API_KEY` | unset | The key itself, for a test; `QZ_API_KEY_FILE` wins when both are set. Neither set: the server answers unauthenticated, as it always did, and the start-up line says `no key` |
+| `QZ_MODEL_ID` | `nemochonk-nano` via `./run.sh`, otherwise unset | Overrides the model ID in `/v1/models`, completion responses and `/stats`. The GGUF path and metadata stay unchanged. |
+| `QZ_WEB_SEARCH` | auto via `./run.sh`, otherwise off | The launcher enables [Brave search for Anthropic Messages](anthropic.md) and the loopback search API when the key file is readable and nonempty. Set to `0` to disable. |
+| `QZ_BRAVE_API_KEY_FILE` | `./run.sh` checks `~/.config/quartz/brave.key` | First line holds the Brave key. Takes precedence over `BRAVE_API_KEY`. |
+| `QZ_SEARCH_PROVIDER` | `brave` | Brave is the only supported provider. |
+| `QZ_SEARCH_PORT` | `5002` | Search API on 127.0.0.1. Set to 0 to disable the separate listener while keeping search in Messages. |
+| `QZ_SEARCH_MAX_USES` | `8` | Maximum search attempts per turn, 1 to 100. |
+| `QZ_SEARCH_RESULTS` | `8` | Maximum results per search, 1 to 20. |
+| `QZ_SEARCH_RPM` | `60` | Rolling one-minute limit for the process across both interfaces. |
+| `QZ_SEARCH_CONTEXT` | off | Use Brave LLM Context for Messages instead of Web Search. |
 | `QZ_FORCE_GREEDY` | off | The server decodes every request greedily, ignoring its sampling fields (for A/B runs of clients that always sample) |
 | `QZ_DEVICES` | `0,1` | The cards to use, as HIP ordinals: two, or four with `QZ_TP=4` (`0,1,2,3`). On a machine with other GPUs the server first hides the non-gfx906 cards, so ordinals count gfx906 cards only |
 | `QZ_TP` | `2` | Card count, `2` or `4`; the library must be built for it (`make tp4` for 4). The server's `--tp` sets it |
@@ -62,7 +89,7 @@ variable is on for any value but `0`.
 | `QZ_SW_MARGIN`, `QZ_SW_WIN` | Qwen: `0.95`, `128`; Inkling: `0.82`, `24` | The speed rule. Qwen: DSpine leaves when its tok/s over the last `win` tokens drops below `margin` times MTP's last measured rate (kept across requests). Inkling: DSpark leaves when its tok/s over `win` tokens drops below `margin` times the single step's (timed at the start and whenever the context has moved 2048 positions) |
 | `QZ_SW_DSPROBE` | `1024` | Qwen: MTP tokens before a blind DSpine probe outside the triggers; doubled up to 8192 each time DSpine is left by rate within 4 windows, reset after a longer DSpine stretch. `0`: no blind probes |
 | `QZ_SW_PROBE` | `64` | Inkling: single steps before DSpark is tried again, doubled up to 2048 when it is left again soon after |
-| `QZ_IMG_CACHE` | `128` | Encoded images the engine keeps (least recently used out), and so the most images one request can carry. Host memory: 4 x hidden bytes per image token, 8 KB on Qwen4 (about 11 MB for a 1,365-token screenshot, 32 MB for a 4,096-token image) |
+| `QZ_IMG_CACHE` | `8` for TP3 vision, otherwise `128` | Limits cached images and images per request. Each cached NemoChonk row uses 12 KiB on the host, up to 36.1 MiB per full-size image. Active image embeddings also need this much space per GPU. |
 | `QZ_IMG_MIN_TOKENS`, `QZ_IMG_MAX_TOKENS` | `8`, `4096` | Fewest and most tokens an image resizes to; each token takes a context row. Inkling reads only the maximum |
 | `QZ_START_RETRIES` | `3` | Start attempts when the server crashes or hangs before it is ready; `0` runs without the supervisor. A peer check that hangs is its own case: one restart with `QZ_LINK=host`, in the default mode only |
 | `QZ_RUN_RESTARTS` | `5` | Restarts after the server dies once it is ready: a device error ends the process. Each wait is 5 s, doubled per consecutive quick death up to 60 s; a run of 10 minutes clears the count. `0` never restarts |
@@ -87,7 +114,7 @@ requests by continuous batching ([concurrent serving](concurrent-serving.md)).
 | `QZ_PROMPT_REUSE` | on | Server: a chat prompt whose text extends a recent turn (its prompt and the answer the model generated) keeps that turn's token ids up to the last control token both share, and tokenizes only the rest. A sampled answer sometimes splits a word into other tokens than the tokenizer would (`od`+`emode` for `odem`+`ode`); re-tokenized, the next turn left the stored sequence inside the answer and, past the store's restore points, prefilled again from row 0. `0` re-tokenizes every prompt whole |
 | `QZ_KV_POOL` | `1` | Parked sequences keep their KV pages in VRAM (a refcounted page pool) until the space is needed. `0` moves every parked sequence to host memory and turns off batched decode |
 | `QZ_KV_HOST_GB` | `16` | Host memory for sequences paged out of VRAM; when it is full, stored entries are dropped to make room. `0` turns the sequence store off |
-| `QZ_SCHED_BATCH` | `1` | Continuous batching: requests that are decoding share one verify round (Qwen 2-3, Inkling up to 8 requests in rounds of up to `QZ_INK_WMAX` rows, Qwen4 up to 8 requests, each drafting with DFlash2 in wide rounds of up to 24 rows when the drafter is loaded), and a new request joins a running batch between its rounds. `0` turns batching off: requests run one at a time, FIFO |
+| `QZ_SCHED_BATCH` | `1` | Concurrent requests share decode rounds (NemoChonk TP3 up to 5, Qwen 2-3, Inkling up to 8 requests in rounds of up to `QZ_INK_WMAX` rows, Qwen4 up to 8 requests, each drafting with DFlash2 in wide rounds of up to 24 rows when the drafter is loaded), and a new request joins a running batch between its rounds. `0` turns batching off. NemoChonk then uses the legacy single-history cache |
 | `QZ_Q4_KEYED` | on | Qwen4 sampling keyed by position: the token at index i is the Gumbel-max pick over the sampler chain's candidates, with noise hashed from (seed, i, token), so a seeded request gives the same tokens solo, in any batch, with any drafts and after a yield (the same distribution as before). MTP and DFlash2 drafts are picked with the same noise and accepted when they equal the pick. Solo sampled decode ~2-8% slower than with `0` (the RNG sampler and speculative sampling, whose tokens depend on the schedule) |
 | `QZ_Q4_PF_WIDE` | `32` | Qwen4 with the 8-row verifier (the drafter): a prompt chunk of 2 to this many text rows (a follow-up turn, a tool result, the tail after a cache hit) runs as verify rounds of 8 / 4 / 3 / 2 rows, every row committed, instead of the prefill kernels. The rule reads only the chunk's length, so solo, batch joiners and resumes compute it the same way. 2x MI50, pos 4116: 8 rows 16 ms against 81, 16 rows 30 against 85, 32 rows 59 against 90 (48 rows: 87 against 94, but 90 against 67 at pos 276). Outputs of prompts with such chunks differ from the prefill kernels' (other GEMMs and attention); `0` turns it off |
 | `QZ_Q4_PF_SUB` | `1024` | Qwen4: a request entering a running batch prefills in pieces of this many rows (a multiple of 64) while another stream decodes, with one batch round before each piece, so the running streams wait one piece at a time instead of the whole prompt. Smaller: smoother decode for the others, slower prefill for the joiner (8k-token joiner: 512 = 0.3 s largest gap, 1.55x the prefill time; 1024 = 0.45 s, 1.25x; 2048 = 0.8 s, 1.1x) |
@@ -100,6 +127,7 @@ requests by continuous batching ([concurrent serving](concurrent-serving.md)).
 
 | Variable | Default | Effect |
 |---|---|---|
+| `QZ_MAX_OUTPUT` | unset | Optional positive integer default for chat and text completions. When unset, generation can use all remaining context. Explicit client limits take precedence. |
 | `QZ_TRACE` | unset | Directory for one JSON file per request, read with `quartz/server/quartz_trace.py` |
 | `QZ_RUN` | unset | The run label `GET /stats` answers as `run`: which run produced these traces. Unset, the `QZ_TRACE` directory's name stands in |
 | `QZ_SW_LOG` | off | One `sw_seg:` line per drafter segment while the switch is on: drafter, first position, tokens, rounds, ms, tok/s, tokens per round, why it ended and the numbers behind it. Qwen adds an `sw_ev:` line for a trigger edge that moves nothing and an `sw_out:` line with the DSpine-to-MTP hand-off times. Both models |

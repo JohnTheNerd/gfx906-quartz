@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenAI-compatible server for the quartz engine: chat, completions, SSE, tools, images.
+"""Quartz inference server for OpenAI-compatible completions and Anthropic Messages.
 Run: python3 quartz/server/quartz_server.py --model <target.gguf> [--drafter <draft.gguf>] [--mmproj <projector.gguf>]"""
 import argparse
 import base64
@@ -17,11 +17,12 @@ import subprocess
 import sys
 import threading
 import time
-import traceback
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import anthropic_api
+import brave_search
 import dialects
 
 
@@ -167,6 +168,13 @@ class QzSampling(ctypes.Structure):
                 ("n_order", ctypes.c_int), ("order", ctypes.c_int * 8)]
 
 
+class QzSessionStats(ctypes.Structure):
+    _fields_ = [(k, ctypes.c_uint64) for k in (
+        "max_streams", "page_tokens", "active_pages", "shared_pages", "checkpoints",
+        "host_bytes", "host_budget_bytes", "prefill_tokens", "batch_rounds",
+        "batch_tokens", "peak_batch", "preemptions", "spill_pages", "reload_pages")]
+
+
 class QzInfo(ctypes.Structure):
     _fields_ = [("arch", ctypes.c_char * 32), ("name", ctypes.c_char * 128), ("n_vocab", ctypes.c_int),
                 ("max_ctx", ctypes.c_int), ("img_pad", ctypes.c_int), ("vision", ctypes.c_int),
@@ -300,6 +308,9 @@ class Engine:
             L.qz_kv_stats.restype = ctypes.c_int
             L.qz_kv_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
                                       ctypes.POINTER(ctypes.c_int)]
+        if hasattr(L, "qz_session_stats_get"):
+            L.qz_session_stats_get.restype = ctypes.c_int
+            L.qz_session_stats_get.argtypes = [ctypes.c_void_p, ctypes.POINTER(QzSessionStats)]
         self.L = L
         self.vision = False
         self.reuse, self.reuse_lock = [], threading.Lock()
@@ -332,6 +343,8 @@ class Engine:
 
     def drafter_name(self, drafted):
         """Name of the decode mode for the log line."""
+        if self.arch == "nemochonk":
+            return "mtp" if drafted else "plain"
         if self.arch == "qwen35":
             if env_on("QZ_PLAIN"):
                 return "plain"
@@ -386,8 +399,11 @@ class Engine:
                 if i < 0:
                     raise ValueError("image %d (%s) could not be decoded or encoded"
                                      % (len(out), image_kind(b)))
-                log("image %d: %dx%d = %d tok, %.0f ms"
-                    % (len(out), nx.value, ny.value, nx.value * ny.value, 1000 * (time.time() - t0)))
+                rows = nx.value * ny.value
+                if self.arch == "nemochonk":
+                    rows += ny.value - 1  # [IMG_BREAK] rows in the projected embeddings
+                log("image %d | %dx%d grid | %d rows | %.0f ms"
+                    % (len(out), nx.value, ny.value, rows, 1000 * (time.time() - t0)))
                 out.append((i, nx.value, ny.value))
         return out
 
@@ -411,13 +427,16 @@ class Engine:
             raise ValueError("%d images, %d image tokens in the prompt" % (len(imgs), k))
         return out
 
-    def render(self, messages, tools=None, kwargs=None):
+    def render(self, messages, tools=None, kwargs=None, *, preserve_turns=False):
         if self.template is None:
             raise ValueError("model has no chat template")
         args = {"messages": messages, "add_generation_prompt": True}
         if tools:
             args["tools"] = tools
-        if self.arch == "nemochonk":
+        if self.arch == "nemochonk" and (preserve_turns or env_on("QZ_NC_NATIVE_TURNS")):
+            # The NemoChonk Nano template accepts interleaved system reminders.
+            args.update(bos_token="<s>", eos_token="</s>")
+        elif self.arch == "nemochonk":
             # Mistral's Jinja template enforces ns.index parity over all 'user' and plain-'assistant'
             # messages (skipping 'assistant' with tool_calls and 'tool' messages), plus non-empty
             # plain-assistant content and at most one leading 'system' message.
@@ -591,7 +610,21 @@ class Engine:
                     state["gone"] = True
                 state["sent"] = end
 
+        first_emit = None
+
         def cb(_user, toks, n):
+            nonlocal first_emit
+            if first_emit is None and n:
+                first_emit = time.monotonic()
+            try:
+                return emit(toks, n)
+            except Exception as exc:
+                # ctypes otherwise prints the exception, including any text it carries.
+                log_request_error(exc)
+                state["failed"] = True
+                return False
+
+        def emit(toks, n):
             if every > 0:
                 PROGRESS.add(lg, n, every)
             else:
@@ -605,6 +638,7 @@ class Engine:
                 if stop_strings:
                     cut = min((state["text"].find(s) for s in stop_strings if s in state["text"]), default=-1)
                     if cut >= 0:
+                        st.stop_sequence = next(s for s in stop_strings if state["text"].startswith(s, cut))
                         state["text"] = state["text"][:cut]
                         state["stopped"] = "stop"
                         flush(True)
@@ -633,14 +667,20 @@ class Engine:
             req.owner = session.encode("utf-8", "replace") if session else None
             req.cb = EMIT_CB(cb)   # held by req until qz_wait returns: the engine calls it
             req.user = None
+            submitted = time.monotonic()
             reqid = self.L.qz_submit(self.ctx, ctypes.byref(req))
             rid.append(reqid)
             if reqid > 0:
+                log(f"#{reqid} start | {len(prompt):,} input | max {max_new:,} output | ctx {self.max_ctx:,}")
                 if w.gone:            # the client left before the id existed
                     self.L.qz_abort_id(self.ctx, reqid)
                 rc = self.L.qz_wait(self.ctx, reqid, ctypes.byref(st))
             else:
                 rc, st.stop = -1, -1
+        st.ttft_ms = (first_emit - submitted) * 1000 if first_emit is not None else None
+        st.elapsed_ms = (time.monotonic() - submitted) * 1000
+        if state.get("failed"):
+            return "", [], st, "error"
         state["text"] += dec.decode(b"", final=True)
         flush(True)
         if record is not None and rc == 0 and not images:
@@ -654,6 +694,14 @@ class Engine:
         else:
             finish = "length"
         return state["text"], state["ids"], st, finish
+
+    def session_stats(self):
+        if not hasattr(self.L, "qz_session_stats_get"):
+            return None
+        out = QzSessionStats()
+        if self.L.qz_session_stats_get(self.ctx, ctypes.byref(out)) != 0:
+            return None
+        return {k: getattr(out, k) for k, _ in out._fields_}
 
     def sched_stats(self):
         """The engine's queue: (queued, running) from qz_sched_stats — the scheduler's
@@ -681,8 +729,7 @@ class Engine:
         return res.value, tot.value
 
 
-# QZ_TRACE=<dir>: one JSON file per request, with flags for answers that look cut
-# short. Read them with quartz/server/quartz_trace.py.
+# QZ_TRACE stores measurements only. Even model output can echo a private prompt.
 TRACE = env_str("QZ_TRACE")
 # QZ_PROMPT_REUSE=0: chat prompts always re-tokenized whole (Engine.tokenize_chat_reuse)
 REUSE_ON = env_int("QZ_PROMPT_REUSE", 1) != 0
@@ -1041,6 +1088,9 @@ def stats_json():
                  "vision": bool(getattr(eng, "vision", False)
                                 or (getattr(eng, "info", None) and eng.info.vision)),
                  "dspine": bool(getattr(eng, "info", None) and eng.info.dspine)}
+    if model and model["arch"] == "nemochonk":
+        model["mtp"] = model["dspine"]
+        model["dspine"] = False
     live = live_numbers()
     queued, running, kv = None, None, None
     if eng is not None:
@@ -1055,11 +1105,16 @@ def stats_json():
             live["prefill_tps"] = round(1000.0 * last["prompt_n"] / last["prompt_ms"], 1)
         live["tokens_per_round"] = last.get("tokens_per_cycle")
     ceiling = getattr(eng, "max_ctx", None) if eng is not None else None
+    context = ctx_numbers(ceiling, kv)
+    if model and model["arch"] == "nemochonk" and hasattr(eng, "session_stats"):
+        pages = eng.session_stats()
+        if pages is not None:
+            context["sessions"] = pages
     return {"model": model,
             "run": env_str("QZ_RUN") or (os.path.basename(TRACE) if TRACE else None),
             "trace_dir": TRACE, "trace_files": trace_files(),
             "in_flight": in_flight, "queued": queued,
-            "live": live, "ctx": ctx_numbers(ceiling, kv),
+            "live": live, "ctx": context,
             "last": last, "totals": totals,
             "gpu": gpu_cards(), "host": host_numbers(), "cpu": cpu_numbers(),
             "uptime_s": uptime_s(), "pid": os.getpid(),
@@ -1206,6 +1261,19 @@ def select_devices():
             len(keep), len(arches), ",".join(str(i) for i in keep), " ".join(arches)))
 
 
+def ram_summary():
+    mem = host_numbers()
+    available, total = mem["mem_available_gb"], mem["mem_total_gb"]
+    if available is None or total is None:
+        return ""
+    return f" | RAM {available:.2f}/{total:.2f} GiB available"
+
+
+def log_request_error(exc):
+    # Exception messages, URLs and tracebacks can contain arbitrary request data.
+    log(f"request failed | {type(exc).__name__}")
+
+
 def log(msg):
     sys.stderr.write("%s %s\n" % (time.strftime("%H:%M:%S"), msg))
     sys.stderr.flush()
@@ -1214,6 +1282,7 @@ def log(msg):
 # The engine names the link it runs on in one line as it starts: peer access, or pinned
 # host memory when the cards have no peer pair. The start-up summary repeats it.
 LINK_LINES = (("quartz: peer link ok:", "p2p"),
+              ("quartz: using pinned host memory for TP3", "host"),
               ("quartz: link host (no P2P):", "host (no P2P)"))
 PEER_HANG = ("quartz: peer check:", "did not finish")   # the engine giving up on the peer link
 READY_HANG = b"h"        # what the child says when its peer check hung: a second start may work
@@ -1423,7 +1492,10 @@ def effort_off(v):
 
 
 def model_id(eng):
-    """The /v1/models id, quartz-<general.name>, the same rule for every architecture."""
+    """Use the configured API id or derive one from the GGUF name."""
+    alias = env_str("QZ_MODEL_ID")
+    if alias:
+        return alias
     name = eng.info.name.decode(errors="replace") or eng.arch
     slug = re.sub(r"[^a-z0-9.]+", "-", name.lower()).strip("-")
     return "quartz-" + (slug or eng.arch)
@@ -1435,38 +1507,35 @@ def tool_finish(finish, calls):
     return "tool_calls" if calls and finish == "stop" else finish
 
 
+class QuartzHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # socketserver's default handler prints the exception and a full traceback.
+        log_request_error(sys.exc_info()[1])
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = SEND_TIMEOUT                 # a send that blocks this long raises: the client stopped reading
     eng = None
     args = None
     model_id = "quartz"
+    search = None
+    request_id = None
+    started = time.time()
+    default_output = None  # use all remaining context unless the client sets a limit
     key = None                               # the access key (api_key()); None: no token asked for
     sent_head = False                      # a response head is out: no second one
-    # the previous prompt per session, for the `common` trace metric: bounded, the oldest
-    # session drops first
-    _last_prompts = {}
-    _last_mu = threading.Lock()
 
-    def _common(self, session, prompt):
-        with Handler._last_mu:
-            prev = Handler._last_prompts.get(session) or []
-            common = 0
-            for a, b in zip(prev, prompt):
-                if a != b:
-                    break
-                common += 1
-            Handler._last_prompts[session] = prompt
-            while len(Handler._last_prompts) > 128:
-                Handler._last_prompts.pop(next(iter(Handler._last_prompts)))
-            return common
-
-    def log_request(self, code="-", size="-"):     # only failed requests get an access line
+    def log_request(self, code="-", size="-"):
         if isinstance(code, int) and code >= 400:
-            log("http %s %s" % (code, self.requestline))
+            path = getattr(self, "path", "")
+            route = path if path in ("/v1/chat/completions", "/v1/completions", "/v1/models",
+                                     "/health", "/v1/health", "/stats") else "other"
+            log(f"http {int(code)} | {route}")
 
-    def log_message(self, fmt, *a):
-        log(fmt % a)
+    def log_message(self, fmt, *args):
+        # BaseHTTPRequestHandler also logs malformed request lines and methods.
+        pass
 
     def _json(self, code, obj, extra=()):
         if self.sent_head:                   # a stream is out: its head cannot be sent again
@@ -1476,6 +1545,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
+            if self.request_id:
+                self.send_header("request-id", self.request_id)
             for name, value in extra:        # a response head may carry more than the type
                 self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
@@ -1486,6 +1557,16 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _err(self, code, msg, extra=()):
+        if self.request_id:
+            obj = anthropic_api.error(code, msg, self.request_id)
+            if self.sent_head:
+                self.close_connection = True
+                try:
+                    self.wfile.write(b"event: error\ndata: " + json.dumps(obj).encode() + b"\n\n")
+                except OSError:
+                    pass
+                return
+            return self._json(code, obj, extra)
         self._json(code, {"error": {"message": msg, "type": "invalid_request_error", "code": code}}, extra)
 
     def _file(self, code, body, ctype):
@@ -1516,7 +1597,7 @@ class Handler(BaseHTTPRequestHandler):
             with open(found, "rb") as f:
                 body = f.read()
         except OSError:                      # unreadable is a server fault, not a missing file
-            log("static: %s: %s" % (found, traceback.format_exc()))
+            log("static file read failed")
             return self._err(500, "the file could not be read")
         ctype = CONTENT_TYPES.get(os.path.splitext(found)[1].lower(), "application/octet-stream")
         self._file(200, body, ctype)
@@ -1553,8 +1634,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.sent_head = False               # one handler instance serves a kept-alive connection's requests
+        self.request_id = None
+        path = urllib.parse.urlsplit(self.path).path
+        if self.headers.get("anthropic-version") and (path == "/v1/models" or path.startswith("/v1/models/")):
+            self.request_id = anthropic_api.uid("req")
         if not self._authorized():
             return self._unauthorized(False)
+        if self.request_id:
+            model = dict(id=self.model_id, display_name=self.model_id, type="model", max_input_tokens=self.eng.max_ctx,
+                         max_tokens=self.eng.max_ctx, created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.started)))
+            if path == "/v1/models":
+                return self._json(200, dict(data=[model], first_id=self.model_id, last_id=self.model_id, has_more=False))
+            if urllib.parse.unquote(path[len("/v1/models/"):]) == self.model_id:
+                return self._json(200, model)
+            return self._err(404, "model not found")
         if self.path in ("/health", "/v1/health"):
             self._json(200, {"status": "ok", "cards": self.args.tp})
         elif self.path == "/stats":
@@ -1572,10 +1665,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.sent_head = False               # as in do_GET: the response about to go out is this request's
+        self.request_id = None
         try:
+            path = urllib.parse.urlsplit(self.path).path
+            if path in ("/v1/messages", "/v1/messages/count_tokens"):
+                self.request_id = anthropic_api.uid("req")
             if not self._authorized():       # before the body: a denied request never reaches the engine
                 return self._unauthorized(True)
             req = self._body()
+            if self.request_id:
+                return anthropic_api.handle(self, req, path.endswith("/count_tokens"))
             if self.path == "/v1/chat/completions":
                 return self._complete(req, chat=True)
             if self.path == "/v1/completions":
@@ -1583,8 +1682,8 @@ class Handler(BaseHTTPRequestHandler):
             self._err(404, "not found")
         except BadRequest as e:
             self._err(e.code, str(e))
-        except Exception:                    # last resort: a 500, never a dropped connection
-            log("error: %s\n%s" % (self.requestline, traceback.format_exc()))
+        except Exception as exc:
+            log_request_error(exc)
             self._err(500, "the server could not handle the request (see its log)")
 
     def _body(self):
@@ -1781,6 +1880,57 @@ class Handler(BaseHTTPRequestHandler):
             kw["reasoning_effort"] = "none"
         return kw, off
 
+    def messages_prompt(self, req):
+        """Render once for both Anthropic counting and generation."""
+        kw, no_think = self._template_kwargs(req)
+        eng = self.eng
+        tags = eng.dialect.template_tags
+        try:
+            blobs = extract_images(req["messages"])
+            if blobs and (not eng.vision or len(blobs) > eng.img_cache):
+                raise BadRequest("image input requires vision and sufficient image cache")
+            text = eng.render(escape_specials(normalize_messages(req["messages"]), tags),
+                              escape_specials(req["tools"], tags), kw, preserve_turns=True)
+            if no_think:
+                text = eng.dialect.answer_open(text)
+            tokens = eng.tokenize_chat(text) if blobs else eng.tokenize_chat_reuse(text)
+            if not tokens:
+                raise BadRequest("empty prompt")
+            return tokens, text, blobs
+        except BadRequest:
+            raise
+        except Exception as exc:
+            raise BadRequest("invalid message content or chat template") from exc
+
+    def messages_images(self, tokens, blobs):
+        try:
+            images = self.eng.add_images(blobs)
+            return self.eng.expand_images(tokens, images), images
+        except ValueError as exc:
+            raise BadRequest("invalid image input") from exc
+
+    def messages_generate(self, req, prompt, sampling, limit, reply):
+        tokens, text, images = prompt
+        tools = req["tools"]
+        dialect = self.eng.dialect
+        thinking = dialect.think_open(text)
+        watch = ClientWatch(self.connection, None)
+        session = self.headers.get("x-claude-code-session-id") or self.headers.get("x-session-id")
+        parser = dialect.stream(thinking, tools, lambda s: not reply.gone, reply.delta, lambda calls: True)
+        with gen_slot():
+            _, _, st, finish = self.eng.generate(
+                tokens, limit, parser.feed, req["stop"], False, False, sampling, images,
+                dialect.output_specials(thinking, tools), watch=watch, session=session,
+                record=None if images else text)
+        gone = reply.gone or watch.gone or st.stop == 2
+        self._summary(st, finish, gone, reply.message["id"])
+        if gone or finish == "error":
+            return "gone" if gone else finish, st, [], ""
+        calls = parser.close(finish == "stop")
+        content = "".join(reply.text)
+        reply.close_text()
+        return finish, st, calls or [], content
+
     def _complete(self, req, chat):
         self._validate(req, chat)
         sampling, err, notes = self._sampling(req)
@@ -1831,7 +1981,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def _answer(self, req, chat, prompt, text, think_open, blobs, sampling, notes):
         """The prompt is rendered: images in, then the answer, streamed or whole."""
-        tr = None
         imgs = []
         if blobs:
             try:
@@ -1841,37 +1990,29 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(400, "prompt: %s" % e)
         if not prompt:
             return self._err(400, "empty prompt")
-        if TRACE:
-            tr = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "request": req, "rendered": text,
-                  "think_open": think_open, "n_prompt": len(prompt)}
         max_new = req_int(req, "max_completion_tokens")     # checked by _validate: an int >= 1 or None
         if max_new is None:
             max_new = req_int(req, "max_tokens")
         if max_new is None:
-            max_new = 4096 if chat else 16
+            max_new = self.default_output
         room = self.eng.max_ctx - len(prompt)
         if room < 1:
             return self._err(400, "prompt of %d tokens exceeds the engine context %d" % (len(prompt), self.eng.max_ctx))
-        max_new = max(0, min(int(max_new), room))
+        max_new = room if max_new is None else min(max_new, room)
         stop = req.get("stop") or []
         if isinstance(stop, str):
             stop = [stop]
-        # how much of this prompt matches the session's previous one: the most the prefix
-        # cache can reuse. Per session (a shared attribute would mix concurrent requests)
-        common = self._common(self.headers.get("x-session-id") or "", prompt)
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         obj = "chat.completion" if chat else "text_completion"
         want_ids = bool(req.get("return_tokens"))
-        if tr is not None:
-            tr["rid"], tr["common"] = rid, common
         ign = bool(req.get("ignore_eos"))     # llama-server's option: decode past end-of-generation ids
         if req.get("stream"):
             return self._stream(rid, created, chat, prompt, max_new, stop, want_ids, think_open, ign, sampling,
-                                req.get("tools") if chat else None, tr, imgs, notes)
+                                req.get("tools") if chat else None, imgs, notes)
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         with gen_slot():
-            text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids or tr is not None, ign,
+            text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids, ign,
                                                   sampling, imgs, chat and self.eng.dialect.output_specials(think_open, req.get("tools")), watch=watch,
                                                   session=self.headers.get("x-session-id"), record=self.reuse_text)
         gone = watch.gone or st.stop == 2
@@ -1889,7 +2030,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             choice = {"index": 0, "text": text, "finish_reason": finish}
         self._summary(st, choice["finish_reason"], gone, rid)
-        self._trace(tr, chat, text, ids, st, choice["finish_reason"], think_open, req.get("tools"), max_new, complete)
+        self._trace(rid, chat, text, st, choice["finish_reason"], think_open, req.get("tools"), max_new, complete)
         if finish == "error":
             return self._json(500, ENGINE_ERROR)
         if gone:                                 # nothing goes to a client that left
@@ -1903,9 +2044,9 @@ class Handler(BaseHTTPRequestHandler):
             out["quartz_note"] = "; ".join(notes)
         self._json(200, out)
 
-    def _trace(self, tr, chat, text, ids, st, finish, think_open, tools, max_new, complete):
+    def _trace(self, rid, chat, text, st, finish, think_open, tools, max_new, complete):
         """Write the QZ_TRACE record and flag answers that look cut short."""
-        if tr is None:
+        if not TRACE:
             return
         try:
             reasoning, content, calls = None, text, []
@@ -1922,9 +2063,12 @@ class Handler(BaseHTTPRequestHandler):
                     flags.append("ends with ':' and no tool call")
             if chat:
                 flags += self.eng.dialect.flags(text, think_open, content, calls)
-            tr.update({"finish": finish, "engine_stop": st.stop, "max_new": max_new, "n_gen": st.n_gen,
-                       "n_cached": st.n_cached, "raw": self.eng.detok(ids), "ids": ids,
-                       "reasoning": reasoning, "content": content, "tool_calls": calls, "flags": flags})
+            # Explicit allowlist. Never serialize the request, session, tokens, or responses.
+            tr = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "rid": rid, "chat": chat,
+                  "finish": finish, "engine_stop": st.stop, "max_new": max_new,
+                  "n_prompt": st.n_prompt, "n_gen": st.n_gen, "n_cached": st.n_cached,
+                  "n_tool_calls": len(calls or []), "flags": flags, "timings": self._timings(st),
+                  "ttft_ms": getattr(st, "ttft_ms", None), "elapsed_ms": getattr(st, "elapsed_ms", None)}
             os.makedirs(TRACE, exist_ok=True)
             path = os.path.join(TRACE, "%s-%s.json" % (time.strftime("%Y%m%d-%H%M%S"), tr["rid"][-8:]))
             with open(path, "w") as f:
@@ -1933,7 +2077,7 @@ class Handler(BaseHTTPRequestHandler):
             if shown:
                 log("flag %s: %s" % (os.path.basename(path)[9:-5], "; ".join(shown)))
         except Exception as e:                  # tracing never breaks a request
-            log("trace failed: %r" % e)
+            log("trace failed | " + type(e).__name__)
 
     def _summary(self, st, finish, gone=False, rid=None):
         t = self._timings(st)
@@ -1942,11 +2086,21 @@ class Handler(BaseHTTPRequestHandler):
             mode = " | %d sw: mtp %.1f s, df %.1f s, catchup %.0f ms" % (
                 st.n_switch, st.sw_mtp_ms / 1000.0, st.sw_df_ms / 1000.0, st.sw_catch_ms)
         else:
-            mode = " " + self.eng.drafter_name(st.dspine)
-        log("#%s done %d tok %.1f t/s %.2f/rnd%s | prompt %d, %d cached, %.1f s, %.0f t/s%s" % (
-            st.req_id or "?", t["predicted_n"], t["predicted_per_second"], t["tokens_per_cycle"], mode,
-            st.n_prompt, t["cache_n"], t["prompt_ms"] / 1000, t["prompt_per_second"],
-            "" if why == "stop" else " | stop %d %s" % (st.stop, why)))
+            name = self.eng.drafter_name(st.dspine)
+            mode = "" if name == "plain" else f" {name} {t['tokens_per_cycle']:.2f}/rnd"
+        ttft = getattr(st, "ttft_ms", None)
+        elapsed = getattr(st, "elapsed_ms", st.prefill_ms + st.decode_ms)
+        first = f" | first token {ttft:,.0f} ms" if ttft is not None else ""
+        used = st.n_prompt + st.n_gen
+        limit = self.eng.max_ctx
+        cache_pct = 100 * t["cache_n"] / max(1, st.n_prompt)
+        fill = 100 * used / max(1, limit)
+        percent = "<0.1" if 0 < fill < 0.1 else f"{fill:.1f}"
+        log(f"#{st.req_id or '?'} done ({why}) | {elapsed / 1000:.2f} s{first}"
+            f" | prefill {t['prompt_n']:,} tok @ {t['prompt_per_second']:,.0f} t/s"
+            f" | cached {t['cache_n']:,} ({cache_pct:.0f}%)"
+            f" | decode {st.n_gen:,} tok @ {t['predicted_per_second']:.1f} t/s{mode}"
+            f" | ctx {used:,}/{limit:,} ({percent}%)" + ram_summary())
         with STATS["mu"]:                       # the monitor's numbers, kept beside the log line
             total = STATS["totals"]
             total["requests"] += 1
@@ -1979,7 +2133,7 @@ class Handler(BaseHTTPRequestHandler):
                 "tokens_per_cycle": round(st.decode_tok / st.decode_cycles, 2) if st.decode_cycles else 0}
 
     def _stream(self, rid, created, chat, prompt, max_new, stop, want_ids, think_open=False, ign=False, sampling=None,
-                tools=None, tr=None, imgs=(), notes=()):
+                tools=None, imgs=(), notes=()):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -2021,7 +2175,7 @@ class Handler(BaseHTTPRequestHandler):
 
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         with gen_slot():
-            text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids or tr is not None, ign, sampling, imgs,
+            text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids, ign, sampling, imgs,
                                                   chat and self.eng.dialect.output_specials(think_open, tools), watch=watch,
                                                   session=self.headers.get("x-session-id"), record=self.reuse_text)
         gone = gone or watch.gone or st.stop == 2
@@ -2030,7 +2184,7 @@ class Handler(BaseHTTPRequestHandler):
             calls = ps.close(complete)
             finish = tool_finish(finish, calls)
         self._summary(st, finish, gone, rid)
-        self._trace(tr, chat, text, ids, st, finish, think_open, tools, max_new, complete)
+        self._trace(rid, chat, text, st, finish, think_open, tools, max_new, complete)
         if gone:                                 # nothing goes to a client that left
             self.close_connection = True
             return
@@ -2065,7 +2219,7 @@ def preflight(args):
         log("error: " + msg)
         sys.exit(2)
     if not os.path.isfile(args.lib):
-        die("%s not found: run `%s` first (or pass --lib)" % (args.lib, "make" if args.tp == 2 else "make tp4"))
+        die("%s not found: run `%s` first (or pass --lib)" % (args.lib, "make" if args.tp == 2 else f"make tp{args.tp}"))
     for flag, path in (("--model", args.model), ("--drafter", args.drafter), ("--mmproj", args.mmproj)):
         if not path:
             continue
@@ -2127,6 +2281,23 @@ def disk_reads(pid):
     return None
 
 
+def tp3_projector(model, value):
+    """Only auto-pair a NemoChonk model with the matching BF16 projector."""
+    if value == "0":
+        return None
+    if value and value != "auto":
+        return value
+    folder, name = os.path.split(model)
+    if not name.startswith("NemoChonk-") or not name.endswith("-MXFP4.gguf"):
+        return None
+    projector = "mmproj-" + name.removesuffix("-MXFP4.gguf") + "-BF16.gguf"
+    for directory in (folder, os.path.expanduser("~/models")):
+        candidate = os.path.join(directory, projector)
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def supervise(args):
     """Run the server as a child and restart it when its start crashes or hangs, as
     HIP initialisation occasionally does. Errors the child reports itself, such as
@@ -2162,6 +2333,7 @@ def supervise(args):
             signal.signal(sig, on_signal)
         ready = timed_out = hang = False
         deadline, io = time.time() + wait, disk_reads(child.pid)
+        started = last_report = time.monotonic()
         try:
             while True:
                 left = deadline - time.time()
@@ -2173,6 +2345,10 @@ def supervise(args):
                     ready, hang = said == b"1", said == READY_HANG
                     break
                 now = disk_reads(child.pid)         # still reading the model: not hung
+                if time.monotonic() - last_report >= 15:
+                    last_report = time.monotonic()
+                    reads = f" | {now / 2**30:.1f} GiB read" if now is not None else ""
+                    log(f"loading | {last_report - started:.0f} s{reads}" + ram_summary())
                 if now is not None and io is not None and now > io:
                     deadline = time.time() + wait
                 io = now
@@ -2224,9 +2400,9 @@ def supervise(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--model", required=True, help="target GGUF (a supported architecture: docs/adding-a-model.md)")
-    ap.add_argument("--lib", default=None, help="libquartz.so (default build/bin, or build/tp4 with --tp 4)")
-    ap.add_argument("--tp", type=int, default=env_int("QZ_TP", 2), choices=(2, 4),
-                    help="cards in tensor parallel: 2, or 4 with a `make tp4` library (every GPU pair needs P2P)")
+    ap.add_argument("--lib", default=None, help="libquartz.so (default build/bin, build/tp3 or build/tp4 according to --tp)")
+    ap.add_argument("--tp", type=int, default=env_int("QZ_TP", 2), choices=(2, 3, 4),
+                    help="cards in tensor parallel: 2, 3 (NemoChonk only), or 4 (requires P2P)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--max-ctx", type=int, default=262144, help="context length, at least 1024")
@@ -2236,7 +2412,7 @@ def main():
     ap.add_argument("--top-p", type=float, default=None,
                     help="default top-p; Inkling: 1.0, anything else: 0.95")
     ap.add_argument("--min-p", type=float, default=0.0, help="default min-p")
-    ap.add_argument("--mmproj", default=None, help="vision projector GGUF (Qwen: qwen3vl_merger, Inkling: inkling2v): image input in chat")
+    ap.add_argument("--mmproj", default=None, help="vision projector GGUF for chat images (TP3 NemoChonk defaults to auto, 0 disables)")
     ap.add_argument("--drafter", default=None, help="draft GGUF (Qwen3.8: DSpine, Inkling: DSpark, Qwen4: experimental DFlash2)")
     ap.add_argument("--check-drafter", action="store_true", help="validate the Qwen4 DFlash2 GGUF and exit before GPU setup")
     ap.add_argument("--dspine", dest="drafter", help=argparse.SUPPRESS)   # the old name, kept for scripts
@@ -2248,12 +2424,22 @@ def main():
     args = ap.parse_args()
     if args.max_ctx < 1024:
         ap.error("--max-ctx must be at least 1024")
+    Handler.default_output = env_int("QZ_MAX_OUTPUT", None)
+    if Handler.default_output is not None and Handler.default_output < 1:
+        ap.error("QZ_MAX_OUTPUT must be a positive integer or unset")
     Handler.key = api_key()                  # read before the model load: a key file that is unreadable fails here, not minutes later
-    if Handler.key is None and args.host not in ("127.0.0.1", "localhost", "::1"):
+    try:
+        Handler.search = brave_search.Brave.configured()
+    except (OSError, ValueError) as exc:
+        ap.error("web search configuration: %s" % exc)
+    search_port = env_int("QZ_SEARCH_PORT", 5002) if Handler.search else 0
+    if not 0 <= search_port <= 65535 or search_port and search_port == args.port:
+        ap.error("QZ_SEARCH_PORT must be zero or an available port separate from the inference server")
+    if "QZ_CHILD_READY_FD" not in os.environ and Handler.key is None and args.host not in ("127.0.0.1", "localhost", "::1"):
         log("warning: bound to %s with no key set (QZ_API_KEY_FILE / QZ_API_KEY): everyone who can "
             "reach this port can run the model" % args.host)
     if args.lib is None:
-        args.lib = os.path.join(REPO, "build/bin/libquartz.so" if args.tp == 2 else "build/tp4/libquartz.so")
+        args.lib = os.path.join(REPO, "build/bin/libquartz.so" if args.tp == 2 else f"build/tp{args.tp}/libquartz.so")
     if args.check_drafter:
         if not args.drafter:
             ap.error("--check-drafter requires --drafter")
@@ -2264,13 +2450,15 @@ def main():
         check.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
         check.restype = ctypes.c_int
         sys.exit(0 if check(os.fsencode(args.model), os.fsencode(args.drafter)) == 0 else 1)
-    if args.tp not in (2, 4) and args.mmproj:
-        ap.error("--mmproj requires --tp 2 or --tp 4")
     os.environ["QZ_TP"] = str(args.tp)           # read by the engine's device selection
     if args.reasoning_effort == "template":
         args.reasoning_effort = None
     if args.drafter:                         # read by qz_create
         os.environ["QZ_DRAFTER"] = args.drafter
+    if args.tp == 3:
+        args.mmproj = tp3_projector(args.model, args.mmproj or env_str("QZ_MMPROJ"))
+        if args.mmproj and not env_str("QZ_IMG_CACHE"):
+            os.environ["QZ_IMG_CACHE"] = "8"    # ~289 MiB at full Pixtral resolution
     if args.mmproj:                          # read by qz_create's memory check
         os.environ["QZ_MMPROJ"] = args.mmproj
     # read by the HIP runtime at libquartz's first device touch: with P2P the uncached
@@ -2282,8 +2470,11 @@ def main():
     preflight(args)
     if "QZ_CHILD_READY_FD" not in os.environ and env_int("QZ_START_RETRIES", 3) != 0:
         supervise(args)
+    search_httpd = brave_search.listener(Handler.search, Handler.key, search_port) if search_port else None
     select_devices()
     t0 = time.time()
+    output = f"{Handler.default_output:,}" if Handler.default_output else "remaining context"
+    log(f"loading | TP{args.tp} | ctx {args.max_ctx:,} | default output {output}" + ram_summary())
     start = StartUp()
     stop_watch = watch_start(start)          # the engine's own start-up lines, read here
     try:
@@ -2306,14 +2497,21 @@ def main():
         args.top_p = 1.0 if Handler.eng.arch == "inkling2_loop" else 0.95
     Handler.args = args
     Handler.model_id = model_id(Handler.eng)
+    if Handler.eng.arch == "nemochonk" and args.tp == 3 and env_on("QZ_NC_SAMPLING") and not env_on("QZ_FORCE_GREEDY"):
+        log("NemoChonk TP3 target sampling enabled | temperature 0 selects greedy decoding")
+    elif Handler.eng.arch == "nemochonk":
+        log("NemoChonk uses greedy decoding | temperature, top-k, top-p, min-p and seed have no effect")
     drafted = Handler.eng.info.dspine or (Handler.eng.arch != "qwen4exp" and bool(args.drafter))
     log("ready in %.1f s | ctx %d | %s%s%s%s | %s:%d%s" % (
         time.time() - t0, Handler.eng.max_ctx, Handler.eng.drafter_name(drafted), " + vision" if args.mmproj else "",
         " | %d cards" % args.tp if args.tp != 2 else "",
         " | link " + start.link if start.link else "",
         args.host, args.port,
-        (" | key" if Handler.key else " | no key") + (" | trace " + TRACE if TRACE else "")))
-    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+        (" | key" if Handler.key else " | no key") + (" | stats trace " + TRACE if TRACE else "") + ram_summary()))
+    httpd = QuartzHTTPServer((args.host, args.port), Handler)
+    if search_httpd:
+        threading.Thread(target=search_httpd.serve_forever, daemon=True).start()
+        log("search | Brave | 127.0.0.1:%d" % search_port)
     tell_supervisor(b"1")                    # the supervisor stops waiting
     httpd.serve_forever()
 

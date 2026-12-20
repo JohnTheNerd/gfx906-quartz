@@ -3,6 +3,9 @@
 #include "core/prefix_cache.h"
 #include "vision/pixtral.h"
 #include "nc_engine.h"
+#if QZ_NC == 3
+#include "nc_sessions.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +22,16 @@ struct nc_ctx final : qz_ctx {
     static constexpr int IMG_PAD = 10;   // [IMG]
     nc::nc_engine engine;
     qz_pcache prefix;
+#if QZ_NC == 3
+    nc::nc_sessions sessions{engine};
+    int max_batch() const override { return sessions.width; }
+    bool batchable(const qz_req &) const override { return true; }
+    bool supports_yield() const override { return sched.continuous_on(); }
+    bool keyed_sampling() const override { return qz_env_on("QZ_NC_SAMPLING"); }
+    void decode_batch(qz_req *const *rs, int n) override {
+        if (n == 1) sessions.run(*this, *rs[0]);
+    }
+#endif
     std::string model_name;
     std::atomic<int> aborted{0};
 
@@ -33,6 +46,16 @@ struct nc_ctx final : qz_ctx {
     size_t img_cap = 0;
 
     void init_prefix() {
+#if QZ_NC == 3
+        sched.continuous = true;
+        if (sched.continuous_on()) {
+            sessions.store.init();
+            return;
+        }
+        // A no-cache comparison must also skip the legacy prefix slots
+        // when QZ_SCHED_BATCH=0 selects the single-sequence engine.
+        if (qz_env_int("QZ_NC_CACHE_MIB", 4096) <= 0) return;
+#endif
         if (engine.C[0].recr_slab_bytes == 0) return;
         qz_blob recr{};
         recr.bytes = engine.C[0].recr_slab_bytes;
@@ -46,7 +69,7 @@ struct nc_ctx final : qz_ctx {
         }
         hipStream_t streams[QZ_NC_MAX] = {};
         for (int c = 0; c < nc::nc_engine::TP; ++c) streams[c] = engine.C[c].st;
-        prefix.init(blobs, 16, streams, nc::nc_engine::TP);
+        prefix.init(blobs, nc::nc_engine::TP == 4 ? 16 : 4, streams, nc::nc_engine::TP);
     }
 
     ~nc_ctx() override {
@@ -187,11 +210,15 @@ struct nc_ctx final : qz_ctx {
         out->max_ctx = engine.capacity;
         out->img_pad = IMG_PAD;
         out->vision = vis ? 1 : 0;
-        out->dspine = 0;
+        out->dspine = engine.has_mtp() ? 1 : 0;
     }
 
     void kv_stats(int & resident_tokens, int & total_ctx_tokens) const override {
-        resident_tokens = (int) prefix.keys.size();
+#if QZ_NC == 3
+        if (sched.continuous_on()) resident_tokens = sessions.store.resident.load();
+        else
+#endif
+            resident_tokens = (int) prefix.keys.size();
         total_ctx_tokens = engine.capacity;
     }
 
@@ -201,7 +228,7 @@ struct nc_ctx final : qz_ctx {
 
     int generate(const int32_t * prompt, int n_prompt, const int * images, int n_images,
                  int max_new, const int32_t * stop, int n_stop, qz_emit_cb cb, void * user,
-                 qz_stats * out, const qz_sampling_c * /*smp*/) override {
+                 qz_stats * out, const qz_sampling_c * smp) override {
         qz_stats st{};
         st.n_prompt = n_prompt;
         st.req_id = req_id;
@@ -226,6 +253,12 @@ struct nc_ctx final : qz_ctx {
 
         try {
             const auto t0 = std::chrono::steady_clock::now();
+#if QZ_NC == 3
+            nc::nc_sampling sampling;
+            if (!sampling.init(smp)) return finish(-1);
+            engine.packed_verify = qz_env_int("QZ_NC_PACKED", 1) != 0;
+            engine.packed_group = qz_env_int("QZ_NC_PACKED_GDP", 1) != 0;
+#endif
             std::vector<uint64_t> pkeys(n_prompt);
             for (int i = 0; i < n_prompt; ++i) pkeys[i] = (uint32_t) prompt[i];
             std::vector<int32_t> irow;
@@ -266,6 +299,9 @@ struct nc_ctx final : qz_ctx {
                                                 n_images > 0 ? (irow.data() + p0) : nullptr);
                 ++st.prefill_cycles;
             }
+#if QZ_NC == 3
+            if (max_new > 0) next_tok = sampling.pick(engine, 0, n_prompt, next_tok);
+#endif
             if (!prefix.slots.empty()) {
                 prefix.keys = pkeys;
                 prefix.take(n_prompt);
@@ -302,13 +338,20 @@ struct nc_ctx final : qz_ctx {
                 const int max_k_ctx = engine.capacity - cur_pos - 2;
                 const int mtp_k = can_mtp ? std::min(cur_mtp_k, std::min(rem - 1, max_k_ctx)) : 0;
                 if (mtp_k >= 1) {
+                    st.dspine = 1;
                     const int T = mtp_k + 1;
                     int32_t draft[4], pred[4], emit[4];
                     draft[0] = cur_tok;
                     for (int d = 0; d < mtp_k; ++d) {
                         draft[d + 1] = engine.run_mtp_draft(draft[d], cur_pos - 1 + d);
                     }
-                    engine.run_verify_graph(draft, T, cur_pos, pred);
+                    engine.run_verify(draft, T, cur_pos, pred);
+#if QZ_NC == 3
+                    for (int j = 0; j < T; ++j) {
+                        pred[j] = sampling.pick(engine, j, cur_pos+j+1, pred[j]);
+                        if (j == T-1 || pred[j] != draft[j+1] || is_stop(pred[j])) break;
+                    }
+#endif
                     ++st.decode_cycles;
                     int n_emit = 0, n_acc = 1, k_last = 0;
                     if (is_stop(pred[0])) {
@@ -343,7 +386,10 @@ struct nc_ctx final : qz_ctx {
                     }
                 } else {
                     const int32_t tok = cur_tok;
-                    cur_tok = engine.forward_chunk(&tok, 1, cur_pos, true);
+                    cur_tok = engine.forward_chunk(&tok, 1, cur_pos, true, nullptr, nullptr, true);
+#if QZ_NC == 3
+                    cur_tok = sampling.pick(engine, 0, cur_pos+1, cur_tok);
+#endif
                     if (!prefix.slots.empty()) prefix.keys.push_back((uint32_t) tok);
                     ++cur_pos;
                     ++st.decode_cycles;
@@ -378,8 +424,20 @@ qz_ctx * qz_nemochonk_create(const char * path, const qz_create_opts & o) {
     try {
         if (!ctx->engine.init(path, o.max_ctx)) return nullptr;
         ctx->init_prefix();
+        qz_mem_report(stderr, nc::nc_engine::TP);
     } catch (const nc::nc_error &) {
         return nullptr;
     }
     return ctx.release();
+}
+
+extern "C" int qz_session_stats_get(qz_ctx *c, qz_session_stats *out) {
+#if QZ_NC == 3
+    // Only NemoChonk is registered in the three-card library.
+    if (c && out && c->sched.continuous_on()) {
+        static_cast<nc_ctx *>(c)->sessions.stats(*out);
+        return 0;
+    }
+#endif
+    return -1;
 }

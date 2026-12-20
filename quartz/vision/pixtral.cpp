@@ -3,7 +3,7 @@
 // CLIP normalization, conv patch projection, pre-RMSNorm, 30 pre-RMSNorm layers with
 // 2D interleaved RoPE (pos_h on dims 0..63, pos_w on dims 64..127) and SwiGLU FFN,
 // mm.input_norm RMSNorm, 2x2 unfold patch merger (d*4 + dy*2 + dx), 2-layer GELU-tanh MLP,
-// and [IMG_BREAK] embedding insertion between rows. Runs on card 0.
+// and [IMG_BREAK] embedding insertion between rows. TP3 places contiguous groups of layers on each card.
 #include "pixtral.h"
 #include "loader.h"
 #include "core/devices.h"
@@ -192,13 +192,24 @@ struct vlayer {
 };
 }   // namespace
 
-struct qz_vision {
+struct vision_stage {
+    int first = 0, end = 0;
     int dev = -1;
     hipStream_t st = nullptr;
     rocblas_handle blas = nullptr;
     qz_loader ld;
     std::vector<vlayer> L;
     std::vector<void *> extra_allocs;
+    // Live across a layer: residual x, input h, FP32 projections y and FFN gate G.
+    // Q/K/V share G, attention output shares h, scores and probabilities share y.
+    __half * h = nullptr, * G = nullptr;
+    float * x = nullptr, * y = nullptr;
+};
+
+struct qz_vision {
+    std::vector<vision_stage> stages;
+    float * bridge = nullptr;
+    static constexpr size_t bridge_floats = 1 << 20;
     const __half * patch_w = nullptr, * merger_w = nullptr, * mm1_w = nullptr, * mm2_w = nullptr;
     const float * pre_w = nullptr, * mm_in_norm_w = nullptr, * img_break = nullptr;
     float eps = 1e-5f, theta = 10000.f;
@@ -207,8 +218,7 @@ struct qz_vision {
     int image_size = 1540, n_out = 0, max_tok = 3025, np_max = 12100;
     unsigned char * rgb = nullptr;
     size_t rgb_cap = 0;
-    __half * P = nullptr, * h = nullptr, * Q = nullptr, * K = nullptr, * V = nullptr, * O = nullptr, * G = nullptr, * Pa = nullptr;
-    float * x = nullptr, * y = nullptr, * S = nullptr, * out = nullptr;
+    float * out = nullptr;
     int n_tok = 0;
     double ms = 0;
 };
@@ -225,17 +235,100 @@ bool qz_vision_is(const char * path) {
 
 void qz_vision_free(qz_vision * v) {
     if (!v) return;
-    if (v->dev >= 0 && hipSetDevice(v->dev) == hipSuccess) {
-        if (v->st) (void) hipStreamSynchronize(v->st);
-        for (void * p : { (void *) v->rgb, (void *) v->P, (void *) v->h, (void *) v->Q, (void *) v->K, (void *) v->V,
-                          (void *) v->O, (void *) v->G, (void *) v->Pa, (void *) v->x, (void *) v->y, (void *) v->S, (void *) v->out })
+    for (auto & part : v->stages) {
+        if (part.dev < 0 || hipSetDevice(part.dev) != hipSuccess) continue;
+        if (part.st) (void) hipStreamSynchronize(part.st);
+        if (&part == &v->stages.front() && v->rgb) (void) qz_dfree(v->rgb);
+        if (&part == &v->stages.back() && v->out) (void) qz_dfree(v->out);
+        for (void * p : {(void *)part.x, (void *)part.y, (void *)part.h, (void *)part.G})
             if (p) (void) qz_dfree(p);
-        for (void * p : v->extra_allocs) if (p) (void) qz_dfree(p);
-        for (auto & t : v->ld.ts) if (!t.shared && t.vals) (void) qz_dfree(t.vals);
-        if (v->blas) rocblas_destroy_handle(v->blas);
-        if (v->st) (void) hipStreamDestroy(v->st);
+        for (void * p : part.extra_allocs) if (p) (void) qz_dfree(p);
+        for (auto & t : part.ld.ts) if (!t.shared) {
+            if (t.vals) (void) qz_dfree(t.vals);
+            if (t.scal) (void) qz_dfree(t.scal);
+        }
+        if (part.blas) rocblas_destroy_handle(part.blas);
+        if (part.st) (void) hipStreamDestroy(part.st);
     }
+    if (v->bridge) (void) hipHostFree(v->bridge);
     delete v;
+}
+
+static bool init_stage(qz_vision * v, vision_stage & part) {
+    if (hipSetDevice(part.dev) != hipSuccess ||
+        hipStreamCreateWithFlags(&part.st, hipStreamNonBlocking) != hipSuccess) return false;
+    // Convert a matmul tensor (F16, BF16, or F32) to F16 on GPU. BF16 converts in-place.
+    auto as_f16 = [&](const char * n, int64_t expected_nel) -> const __half * {
+        const qz_dev_tensor * t = part.ld.get(n);
+        if (!t) return nullptr;
+        const int64_t nel = t->ne0 * t->ne1;
+        if (expected_nel > 0 && nel != expected_nel) return nullptr;
+        if (t->type == GGML_TYPE_F16) return (const __half *) t->vals;
+        if (t->type == GGML_TYPE_BF16) {
+            v_bf16_to_f16_inplace<<<(nel + 255) / 256, 256, 0, part.st>>>((uint16_t *) t->vals, (size_t) nel);
+            return (const __half *) t->vals;
+        }
+        if (t->type == GGML_TYPE_F32) {
+            __half * buf = nullptr;
+            qz_mem_scope mem("vision");
+            if (qz_dmalloc(&buf, (size_t) nel * 2, "w_f16") != hipSuccess) return nullptr;
+            part.extra_allocs.push_back(buf);
+            v_f32_to_f16<<<(nel + 255) / 256, 256, 0, part.st>>>((const float *) t->vals, buf, (size_t) nel);
+            return buf;
+        }
+        return nullptr;
+    };
+    auto f32 = [&](const char * n, int64_t len) -> const float * {
+        const qz_dev_tensor * t = part.ld.get(n);
+        if (!t || t->type != GGML_TYPE_F32 || t->ne0 * t->ne1 != len) return nullptr;
+        return (const float *) t->vals;
+    };
+
+    if (&part == &v->stages.front()) {
+        v->patch_w = as_f16("v.patch_embd.weight", (int64_t) V_K * V_D);
+        v->pre_w = f32("v.pre_ln.weight", V_D);
+        if (!v->patch_w || !v->pre_w) return false;
+    }
+    if (&part == &v->stages.back()) {
+        v->mm_in_norm_w = f32("mm.input_norm.weight", V_D);
+        v->merger_w = as_f16("mm.patch_merger.weight", (int64_t) V_MM * V_D);
+        const qz_dev_tensor * m2 = part.ld.get("mm.2.weight");
+        if (!m2 || m2->ne1 <= 0 || m2->ne1 > V_FF) return false;
+        v->n_out = (int) m2->ne1;
+        v->mm1_w = as_f16("mm.1.weight", (int64_t) V_D * v->n_out);
+        v->mm2_w = as_f16("mm.2.weight", (int64_t) v->n_out * v->n_out);
+        v->img_break = f32("v.token_embd.img_break", v->n_out);
+        if (!v->mm_in_norm_w || !v->merger_w || !v->mm1_w || !v->mm2_w)
+            return false;
+    }
+    char nm[64];
+    for (int l = part.first; l < part.end; l++) {
+        auto n = [&](const char * s) { snprintf(nm, sizeof nm, "v.blk.%d.%s", l, s); return nm; };
+        vlayer y{};
+        y.q_w    = as_f16(n("attn_q.weight"),    (int64_t) V_D * V_D);
+        y.k_w    = as_f16(n("attn_k.weight"),    (int64_t) V_D * V_D);
+        y.v_w    = as_f16(n("attn_v.weight"),    (int64_t) V_D * V_D);
+        y.o_w    = as_f16(n("attn_out.weight"),  (int64_t) V_D * V_D);
+        y.gate_w = as_f16(n("ffn_gate.weight"),  (int64_t) V_D * V_FF);
+        y.up_w   = as_f16(n("ffn_up.weight"),    (int64_t) V_D * V_FF);
+        y.down_w = as_f16(n("ffn_down.weight"),  (int64_t) V_FF * V_D);
+        y.ln1_w  = f32(n("ln1.weight"), V_D);
+        y.ln2_w  = f32(n("ln2.weight"), V_D);
+        if (!y.q_w || !y.k_w || !y.v_w || !y.o_w || !y.gate_w || !y.up_w || !y.down_w || !y.ln1_w || !y.ln2_w)
+            return false;
+        part.L.push_back(y);
+    }
+    if (hipStreamSynchronize(part.st) != hipSuccess) return false;
+
+    qz_mem_scope mem("vision");
+    const size_t np = v->np_max;
+    static_assert(V_FF == 3 * V_D, "QKV storage must fit the FFN scratch");
+    return qz_dmalloc(&part.x, np * V_D * sizeof(float), "residual") == hipSuccess &&
+           qz_dmalloc(&part.h, np * V_D * sizeof(__half), "norm") == hipSuccess &&
+           qz_dmalloc(&part.y, np * V_FF * sizeof(float), "projections") == hipSuccess &&
+           qz_dmalloc(&part.G, np * V_FF * sizeof(__half), "gate") == hipSuccess &&
+           rocblas_create_handle(&part.blas) == rocblas_status_success &&
+           rocblas_set_stream(part.blas, part.st) == rocblas_status_success;
 }
 
 qz_vision * qz_vision_load(const char * path) {
@@ -249,99 +342,47 @@ qz_vision * qz_vision_load(const char * path) {
     }
     const int nl = (int) g.u32("clip.vision.block_count");
     qz_vision * v = new qz_vision;
-    v->dev = qz_dev_of(0);
     v->eps = g.f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
     v->theta = g.f32("clip.rope.freq_base", 10000.f);
     v->image_size = (int) g.u32("clip.vision.image_size", 1540);
-    const int side_tok = (v->image_size + V_PATCH * V_MERGE - 1) / (V_PATCH * V_MERGE);
-    v->max_tok = std::max(1, qz_env_int("QZ_IMG_MAX_TOKENS", side_tok * side_tok));
-    v->np_max = v->max_tok * V_MERGE * V_MERGE;
     auto fail = [&](const char * what) { fprintf(stderr, "quartz_vision(pixtral): %s\n", what); qz_vision_free(v); return (qz_vision *) nullptr; };
-    {
-        qz_mem_scope mem("vision");
-        if (hipSetDevice(v->dev) != hipSuccess || !v->ld.load(path, g, v->dev)) return fail("weights failed to load");
+    if (nl < 1 || v->image_size < V_PATCH * V_MERGE || v->image_size > 1024 * V_PATCH * V_MERGE)
+        return fail("invalid vision dimensions");
+    const int side_tok = (v->image_size + V_PATCH * V_MERGE - 1) / (V_PATCH * V_MERGE);
+    v->max_tok = std::clamp(qz_env_int("QZ_IMG_MAX_TOKENS", side_tok * side_tok), 1, side_tok * side_tok);
+    v->np_max = v->max_tok * V_MERGE * V_MERGE;
+    // The 6-head language shard leaves about 950 MiB less room on card 0.
+    // Put 5/13/12 of the 30 blocks on TP3, leaving space for the final MLP.
+    const int count = qz_ncard == 3 && nl >= 3 ? 3 : 1;
+    v->stages.resize(count);
+    const int first_end = std::max(1, nl / 6);
+    const int cuts[] = {0, first_end, first_end + (nl - first_end + 1) / 2, nl};
+    std::vector<qz_load_target> targets;
+    for (int c = 0; c < count; ++c) {
+        auto & part = v->stages[c];
+        part.dev = qz_dev_of(c);
+        part.first = cuts[c];
+        part.end = count == 1 ? nl : cuts[c + 1];
+        part.ld.skip = [first = part.first, end = part.end, nl](const char * name) {
+            int layer;
+            if (sscanf(name, "v.blk.%d.", &layer) == 1) return layer < first || layer >= end;
+            const bool input = !strcmp(name, "v.patch_embd.weight") || !strcmp(name, "v.pre_ln.weight");
+            return input ? first != 0 : end != nl;
+        };
+        targets.push_back({&part.ld, part.dev, c});
     }
-    if (hipStreamCreateWithFlags(&v->st, hipStreamNonBlocking) != hipSuccess) return fail("stream create failed");
-
-    // Convert a matmul tensor (F16, BF16, or F32) to F16 on GPU. BF16 converts in-place.
-    auto as_f16 = [&](const char * n, int64_t expected_nel) -> const __half * {
-        const qz_dev_tensor * t = v->ld.get(n);
-        if (!t) return nullptr;
-        const int64_t nel = t->ne0 * t->ne1;
-        if (expected_nel > 0 && nel != expected_nel) return nullptr;
-        if (t->type == GGML_TYPE_F16) return (const __half *) t->vals;
-        if (t->type == GGML_TYPE_BF16) {
-            v_bf16_to_f16_inplace<<<(nel + 255) / 256, 256, 0, v->st>>>((uint16_t *) t->vals, (size_t) nel);
-            return (const __half *) t->vals;
-        }
-        if (t->type == GGML_TYPE_F32) {
-            __half * buf = nullptr;
-            qz_mem_scope mem("vision");
-            if (qz_dmalloc(&buf, (size_t) nel * 2, "w_f16") != hipSuccess) return nullptr;
-            v->extra_allocs.push_back(buf);
-            v_f32_to_f16<<<(nel + 255) / 256, 256, 0, v->st>>>((const float *) t->vals, buf, (size_t) nel);
-            return buf;
-        }
-        return nullptr;
-    };
-    auto f32 = [&](const char * n, int64_t len) -> const float * {
-        const qz_dev_tensor * t = v->ld.get(n);
-        if (!t || t->type != GGML_TYPE_F32 || t->ne0 * t->ne1 != len) return nullptr;
-        return (const float *) t->vals;
-    };
-
-    v->patch_w = as_f16("v.patch_embd.weight", (int64_t) V_K * V_D);
-    v->pre_w = f32("v.pre_ln.weight", V_D);
-    v->mm_in_norm_w = f32("mm.input_norm.weight", V_D);
-    v->merger_w = as_f16("mm.patch_merger.weight", (int64_t) V_MM * V_D);
-    const qz_dev_tensor * m2 = v->ld.get("mm.2.weight");
-    if (!m2 || m2->ne1 <= 0) return fail("missing mm.2.weight");
-    v->n_out = (int) m2->ne1;
-    v->mm1_w = as_f16("mm.1.weight", (int64_t) V_D * v->n_out);
-    v->mm2_w = as_f16("mm.2.weight", (int64_t) v->n_out * v->n_out);
-    v->img_break = f32("v.token_embd.img_break", v->n_out);
-    if (!v->patch_w || !v->pre_w || !v->mm_in_norm_w || !v->merger_w || !v->mm1_w || !v->mm2_w)
-        return fail("missing or unexpected tensors");
-
-    char nm[64];
-    for (int l = 0; l < nl; l++) {
-        auto n = [&](const char * s) { snprintf(nm, sizeof nm, "v.blk.%d.%s", l, s); return nm; };
-        vlayer y{};
-        y.q_w    = as_f16(n("attn_q.weight"),    (int64_t) V_D * V_D);
-        y.k_w    = as_f16(n("attn_k.weight"),    (int64_t) V_D * V_D);
-        y.v_w    = as_f16(n("attn_v.weight"),    (int64_t) V_D * V_D);
-        y.o_w    = as_f16(n("attn_out.weight"),  (int64_t) V_D * V_D);
-        y.gate_w = as_f16(n("ffn_gate.weight"),  (int64_t) V_D * V_FF);
-        y.up_w   = as_f16(n("ffn_up.weight"),    (int64_t) V_D * V_FF);
-        y.down_w = as_f16(n("ffn_down.weight"),  (int64_t) V_FF * V_D);
-        y.ln1_w  = f32(n("ln1.weight"), V_D);
-        y.ln2_w  = f32(n("ln2.weight"), V_D);
-        if (!y.q_w || !y.k_w || !y.v_w || !y.o_w || !y.gate_w || !y.up_w || !y.down_w || !y.ln1_w || !y.ln2_w)
-            return fail("missing layer tensors");
-        v->L.push_back(y);
+    qz_mem_scope mem("vision");
+    if (!qz_load_weights(path, g, targets)) return fail("weights failed to load");
+    for (auto & part : v->stages) {
+        if (!init_stage(v, part)) return fail("stage tensors or scratch allocation failed");
+        fprintf(stderr, "quartz_vision(pixtral): HIP %d layers %d..%d, %.1f MiB weights\n",
+                part.dev, part.first, part.end - 1, part.ld.need_bytes / 1048576.);
     }
-    if (hipStreamSynchronize(v->st) != hipSuccess) return fail("weight conversion sync failed");
-
-    const size_t np = v->np_max;
-    const size_t max_out_tok = (size_t) v->max_tok + (size_t) side_tok + 16;
-    bool ok = true;
-    {
-        qz_mem_scope mem("vision");
-        ok = ok && qz_dmalloc(&v->P,   np * V_K * 2, "act") == hipSuccess
-                && qz_dmalloc(&v->x,   np * V_D * 4, "act") == hipSuccess
-                && qz_dmalloc(&v->h,   np * V_D * 2, "act") == hipSuccess
-                && qz_dmalloc(&v->y,   np * V_FF * 4, "act") == hipSuccess
-                && qz_dmalloc(&v->G,   np * V_FF * 2, "act") == hipSuccess
-                && qz_dmalloc(&v->Q,   np * V_D * 2, "act") == hipSuccess
-                && qz_dmalloc(&v->K,   np * V_D * 2, "act") == hipSuccess
-                && qz_dmalloc(&v->V,   np * V_D * 2, "act") == hipSuccess
-                && qz_dmalloc(&v->O,   np * V_D * 2, "act") == hipSuccess
-                && qz_dmalloc(&v->S,   V_SBUF * 4, "attention") == hipSuccess
-                && qz_dmalloc(&v->Pa,  V_SBUF * 2, "attention") == hipSuccess
-                && qz_dmalloc(&v->out, max_out_tok * v->n_out * 4, "out") == hipSuccess;
-    }
-    ok = ok && rocblas_create_handle(&v->blas) == rocblas_status_success && rocblas_set_stream(v->blas, v->st) == rocblas_status_success;
-    if (!ok) return fail("scratch allocation failed");
+    const size_t max_out_tok = (size_t) v->max_tok + side_tok;
+    if (qz_dmalloc(&v->out, max_out_tok * v->n_out * sizeof(float), "out") != hipSuccess)
+        return fail("output allocation failed");
+    if (count > 1 && hipHostMalloc(&v->bridge, v->bridge_floats * sizeof(float), hipHostMallocPortable) != hipSuccess)
+        return fail("vision transfer buffer allocation failed");
     fprintf(stderr, "quartz_vision(pixtral): loaded %d layers, D=%d -> %d, max_size=%d\n", nl, V_D, v->n_out, v->image_size);
     return v;
 }
@@ -350,9 +391,84 @@ int qz_vision_n_embd(const qz_vision * v) { return v->n_out; }
 double qz_vision_last_ms(const qz_vision * v) { return v->ms; }
 
 int qz_vision_copy_rows(const qz_vision * v, float * host) {
-    VCHK(hipSetDevice(v->dev));
-    VCHK(hipMemcpy(host, v->out, (size_t) v->n_tok * v->n_out * 4, hipMemcpyDeviceToHost));
+    int previous;
+    VCHK(hipGetDevice(&previous));
+    VCHK(hipSetDevice(v->stages.back().dev));
+    const auto rc = hipMemcpy(host, v->out, (size_t) v->n_tok * v->n_out * sizeof(float), hipMemcpyDeviceToHost);
+    VCHK(hipSetDevice(previous));
+    VCHK(rc);
     return v->n_tok;
+}
+
+// Peer access is unavailable on this host. Only the residual moves at
+// each stage boundary, in bounded chunks, without rounding to FP16.
+static int transfer_residual(qz_vision * v, vision_stage & src, vision_stage & dst, size_t n) {
+    VCHK(hipSetDevice(src.dev));
+    VCHK(hipStreamSynchronize(src.st));
+    for (size_t off = 0; off < n; off += v->bridge_floats) {
+        const size_t bytes = std::min(n - off, v->bridge_floats) * sizeof(float);
+        VCHK(hipSetDevice(src.dev));
+        VCHK(hipMemcpy(v->bridge, src.x + off, bytes, hipMemcpyDeviceToHost));
+        VCHK(hipSetDevice(dst.dev));
+        VCHK(hipMemcpyAsync(dst.x + off, v->bridge, bytes, hipMemcpyHostToDevice, dst.st));
+        VCHK(hipStreamSynchronize(dst.st));
+    }
+    return 0;
+}
+
+static int encode_stage(qz_vision * v, vision_stage & part, int N, int pw) {
+    VCHK(hipSetDevice(part.dev));
+    hipStream_t s = part.st;
+    const size_t nd = (size_t) N * V_D;
+    const size_t nff = (size_t) N * V_FF;
+    // After RoPE, y is idle until the output projection. Lay the FP32
+    // scores and FP16 probabilities side by side in it, chunking queries.
+    const size_t scores = std::min(V_SBUF, (size_t) v->np_max * V_FF * sizeof(float) /
+                                            (sizeof(float) + sizeof(__half)));
+    const int qc = (int) std::min<size_t>(N, scores / ((size_t) V_H * N));
+    float * S = part.y;
+    __half * Pa = reinterpret_cast<__half *>(S + scores);
+    __half * Q = part.G, * K = Q + nd, * V = K + nd, * O = part.h;
+    const float scale = 1.f / std::sqrt((float) V_HD), one = 1.f, zero = 0.f;
+
+    for (const vlayer & l : part.L) {
+        v_rmsnorm<__half><<<N, 256, 0, s>>>(part.x, l.ln1_w, v->eps, part.h);
+        if (vgemm(part.blas, l.q_w, part.h, part.y,          false, V_D, N, V_D) ||
+            vgemm(part.blas, l.k_w, part.h, part.y + nd,     false, V_D, N, V_D) ||
+            vgemm(part.blas, l.v_w, part.h, part.y + 2 * nd, false, V_D, N, V_D)) return -1;
+        v_qkv_rope<<<N, 256, 0, s>>>(part.y, nd, pw, v->theta, Q, K, V);
+
+        for (int q0 = 0; q0 < N; q0 += qc) {
+            const int nq = std::min(qc, N - q0);
+            VBLAS(rocblas_gemm_strided_batched_ex(part.blas, rocblas_operation_transpose, rocblas_operation_none, N, nq, V_HD, &scale,
+                                                  K, rocblas_datatype_f16_r, V_D, V_HD,
+                                                  Q + (size_t) q0 * V_D, rocblas_datatype_f16_r, V_D, V_HD, &zero,
+                                                  S, rocblas_datatype_f32_r, N, (rocblas_stride) nq * N,
+                                                  S, rocblas_datatype_f32_r, N, (rocblas_stride) nq * N, V_H,
+                                                  rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
+            v_softmax<<<V_H * nq, 256, 0, s>>>(S, N, Pa);
+            VBLAS(rocblas_gemm_strided_batched_ex(part.blas, rocblas_operation_none, rocblas_operation_none, V_HD, nq, N, &one,
+                                                  V, rocblas_datatype_f16_r, V_D, V_HD,
+                                                  Pa, rocblas_datatype_f16_r, N, (rocblas_stride) nq * N, &zero,
+                                                  O + (size_t) q0 * V_D, rocblas_datatype_f16_r, V_D, V_HD,
+                                                  O + (size_t) q0 * V_D, rocblas_datatype_f16_r, V_D, V_HD, V_H,
+                                                  rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
+        }
+        if (vgemm(part.blas, l.o_w, O, part.y, false, V_D, N, V_D)) return -1;
+        v_add_resid<<<(nd + 255) / 256, 256, 0, s>>>(part.x, part.y, nd);
+
+        // SwiGLU FFN: down(silu(gate(h)) * up(h))
+        v_rmsnorm<__half><<<N, 256, 0, s>>>(part.x, l.ln2_w, v->eps, part.h);
+        if (vgemm(part.blas, l.gate_w, part.h, part.y, false, V_FF, N, V_D)) return -1;
+        v_silu_f16<<<(nff + 255) / 256, 256, 0, s>>>(part.y, part.G, nff);
+        if (vgemm(part.blas, l.up_w, part.h, part.y, false, V_FF, N, V_D)) return -1;
+        v_mul_f16<<<(nff + 255) / 256, 256, 0, s>>>(part.y, part.G, nff);
+        if (vgemm(part.blas, l.down_w, part.G, part.y, false, V_D, N, V_FF)) return -1;
+        v_add_resid<<<(nd + 255) / 256, 256, 0, s>>>(part.x, part.y, nd);
+    }
+
+    VCHK(hipGetLastError());
+    return 0;
 }
 
 int qz_vision_encode_rgb(qz_vision * v, const unsigned char * rgb, int w, int h, int * nx_out, int * ny_out) {
@@ -395,77 +511,46 @@ int qz_vision_encode_rgb(qz_vision * v, const unsigned char * rgb, int w, int h,
         return -1;
     }
 
-    VCHK(hipSetDevice(v->dev));
-    hipStream_t s = v->st;
+    auto & first = v->stages.front();
+    VCHK(hipSetDevice(first.dev));
+    hipStream_t s = first.st;
     if (img.size() > v->rgb_cap) {
         if (v->rgb) (void) qz_dfree(v->rgb);
         v->rgb = nullptr;
+        v->rgb_cap = 0;
         qz_mem_scope mem("vision");
         VCHK(qz_dmalloc(&v->rgb, img.size(), "image"));
         v->rgb_cap = img.size();
     }
     VCHK(hipMemcpyAsync(v->rgb, img.data(), img.size(), hipMemcpyHostToDevice, s));
 
+    __half * patches = reinterpret_cast<__half *>(first.y);
     // Patchify + patch_embd + pre_ln (RMSNorm)
     v_patchify<<<N, 256, 0, s>>>(v->rgb, W, pw, v->mean[0], v->mean[1], v->mean[2],
-                                 v->istd[0], v->istd[1], v->istd[2], v->P);
-    if (vgemm(v->blas, v->patch_w, v->P, v->x, false, V_D, N, V_K)) return -1;
-    v_rmsnorm<float><<<N, 256, 0, s>>>(v->x, v->pre_w, v->eps, v->x);
+                                 v->istd[0], v->istd[1], v->istd[2], patches);
+    if (vgemm(first.blas, v->patch_w, patches, first.x, false, V_D, N, V_K)) return -1;
+    v_rmsnorm<float><<<N, 256, 0, s>>>(first.x, v->pre_w, v->eps, first.x);
 
-    const size_t nd = (size_t) N * V_D;
-    const size_t nff = (size_t) N * V_FF;
-    const int qc = std::max(1, (int) std::min<size_t>(N, V_SBUF / ((size_t) V_H * N)));
-    const float scale = 1.f / std::sqrt((float) V_HD), one = 1.f, zero = 0.f;
-
-    for (const vlayer & l : v->L) {
-        v_rmsnorm<__half><<<N, 256, 0, s>>>(v->x, l.ln1_w, v->eps, v->h);
-        if (vgemm(v->blas, l.q_w, v->h, v->y,          false, V_D, N, V_D) ||
-            vgemm(v->blas, l.k_w, v->h, v->y + nd,     false, V_D, N, V_D) ||
-            vgemm(v->blas, l.v_w, v->h, v->y + 2 * nd, false, V_D, N, V_D)) return -1;
-        v_qkv_rope<<<N, 256, 0, s>>>(v->y, nd, pw, v->theta, v->Q, v->K, v->V);
-
-        for (int q0 = 0; q0 < N; q0 += qc) {
-            const int nq = std::min(qc, N - q0);
-            VBLAS(rocblas_gemm_strided_batched_ex(v->blas, rocblas_operation_transpose, rocblas_operation_none, N, nq, V_HD, &scale,
-                                                  v->K, rocblas_datatype_f16_r, V_D, V_HD,
-                                                  v->Q + (size_t) q0 * V_D, rocblas_datatype_f16_r, V_D, V_HD, &zero,
-                                                  v->S, rocblas_datatype_f32_r, N, (rocblas_stride) nq * N,
-                                                  v->S, rocblas_datatype_f32_r, N, (rocblas_stride) nq * N, V_H,
-                                                  rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
-            v_softmax<<<V_H * nq, 256, 0, s>>>(v->S, N, v->Pa);
-            VBLAS(rocblas_gemm_strided_batched_ex(v->blas, rocblas_operation_none, rocblas_operation_none, V_HD, nq, N, &one,
-                                                  v->V, rocblas_datatype_f16_r, V_D, V_HD,
-                                                  v->Pa, rocblas_datatype_f16_r, N, (rocblas_stride) nq * N, &zero,
-                                                  v->O + (size_t) q0 * V_D, rocblas_datatype_f16_r, V_D, V_HD,
-                                                  v->O + (size_t) q0 * V_D, rocblas_datatype_f16_r, V_D, V_HD, V_H,
-                                                  rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
-        }
-        if (vgemm(v->blas, l.o_w, v->O, v->y, false, V_D, N, V_D)) return -1;
-        v_add_resid<<<(nd + 255) / 256, 256, 0, s>>>(v->x, v->y, nd);
-
-        // SwiGLU FFN: down(silu(gate(h)) * up(h))
-        v_rmsnorm<__half><<<N, 256, 0, s>>>(v->x, l.ln2_w, v->eps, v->h);
-        if (vgemm(v->blas, l.gate_w, v->h, v->y, false, V_FF, N, V_D)) return -1;
-        v_silu_f16<<<(nff + 255) / 256, 256, 0, s>>>(v->y, v->G, nff);
-        if (vgemm(v->blas, l.up_w, v->h, v->y, false, V_FF, N, V_D)) return -1;
-        v_mul_f16<<<(nff + 255) / 256, 256, 0, s>>>(v->y, v->G, nff);
-        if (vgemm(v->blas, l.down_w, v->G, v->y, false, V_D, N, V_FF)) return -1;
-        v_add_resid<<<(nd + 255) / 256, 256, 0, s>>>(v->x, v->y, nd);
+    for (size_t i = 0; i < v->stages.size(); ++i) {
+        auto & part = v->stages[i];
+        if (i && transfer_residual(v, v->stages[i-1], part, (size_t) N * V_D)) return -1;
+        if (encode_stage(v, part, N, pw)) return -1;
     }
-
-    // Patch merger: mm.input_norm -> 2x2 unfold (into v->h, exact same size N*V_D) -> mm.patch_merger -> mm.1 -> GELU-tanh -> mm.2
-    v_rmsnorm<float><<<N, 256, 0, s>>>(v->x, v->mm_in_norm_w, v->eps, v->x);
-    v_merge_unfold<<<T_grid, 256, 0, s>>>(v->x, pw, v->h);
-    if (vgemm(v->blas, v->merger_w, v->h, v->y, false, V_D, T_grid, V_MM)) return -1;
-    v_f32_to_f16<<<((size_t) T_grid * V_D + 255) / 256, 256, 0, s>>>(v->y, v->h, (size_t) T_grid * V_D);
-    if (vgemm(v->blas, v->mm1_w, v->h, v->y, false, v->n_out, T_grid, V_D)) return -1;
-    v_gelu_tanh_f16<<<((size_t) T_grid * v->n_out + 255) / 256, 256, 0, s>>>(v->y, v->G, (size_t) T_grid * v->n_out);
+    auto & last = v->stages.back();
+    s = last.st;
+    // Patch merger: mm.input_norm -> 2x2 unfold (into last.h, exact same size N*V_D) -> mm.patch_merger -> mm.1 -> GELU-tanh -> mm.2
+    v_rmsnorm<float><<<N, 256, 0, s>>>(last.x, v->mm_in_norm_w, v->eps, last.x);
+    v_merge_unfold<<<T_grid, 256, 0, s>>>(last.x, pw, last.h);
+    if (vgemm(last.blas, v->merger_w, last.h, last.y, false, V_D, T_grid, V_MM)) return -1;
+    v_f32_to_f16<<<((size_t) T_grid * V_D + 255) / 256, 256, 0, s>>>(last.y, last.h, (size_t) T_grid * V_D);
+    if (vgemm(last.blas, v->mm1_w, last.h, last.y, false, v->n_out, T_grid, V_D)) return -1;
+    v_gelu_tanh_f16<<<((size_t) T_grid * v->n_out + 255) / 256, 256, 0, s>>>(last.y, last.G, (size_t) T_grid * v->n_out);
 
     if (v->img_break) {
-        if (vgemm(v->blas, v->mm2_w, v->G, v->y, false, v->n_out, T_grid, v->n_out)) return -1;
-        v_insert_breaks<<<T_out, 256, 0, s>>>(v->y, v->img_break, nx, v->n_out, v->out);
+        if (vgemm(last.blas, v->mm2_w, last.G, last.y, false, v->n_out, T_grid, v->n_out)) return -1;
+        v_insert_breaks<<<T_out, 256, 0, s>>>(last.y, v->img_break, nx, v->n_out, v->out);
     } else {
-        if (vgemm(v->blas, v->mm2_w, v->G, v->out, false, v->n_out, T_grid, v->n_out)) return -1;
+        if (vgemm(last.blas, v->mm2_w, last.G, v->out, false, v->n_out, T_grid, v->n_out)) return -1;
     }
 
     VCHK(hipGetLastError());

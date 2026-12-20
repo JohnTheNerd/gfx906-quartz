@@ -1,4 +1,4 @@
-# quartz: inference engine for two (or four: make tp4) MI50 (gfx906) cards
+# quartz: inference engine for two, three or four MI50 (gfx906) cards
 BIN       ?= build/bin
 ROCM_PATH ?= /opt/rocm
 HIPCC     ?= $(shell command -v hipcc 2>/dev/null || echo $(ROCM_PATH)/bin/hipcc)
@@ -7,17 +7,22 @@ UNI       := third_party/llama-unicode
 ARCH    := --offload-arch=gfx906
 CXXFLAGS := -O2 -std=c++17 $(ARCH)
 INC     := -I quartz -I $(UNI) -I third_party
-ENGINE  := quartz/loader.cpp $(wildcard quartz/core/*.cpp) $(wildcard quartz/vision/*.cpp) $(wildcard quartz/arch/*/*.cpp)
+ARCH_SOURCES ?= $(wildcard quartz/arch/*/*.cpp)
+ENGINE  := quartz/loader.cpp $(wildcard quartz/core/*.cpp) $(wildcard quartz/vision/*.cpp) $(ARCH_SOURCES)
 UNICODE := $(UNI)/unicode.cpp $(UNI)/unicode-data.cpp
 SOURCES := quartz/capi.cpp quartz/tokapi.cpp $(ENGINE) $(UNICODE)
 OBJECTS := $(addprefix $(BIN)/obj/,$(SOURCES:.cpp=.o))
 DEPS    := $(OBJECTS:.o=.d)
 CONFIG  := $(BIN)/obj/build-config
 
-.PHONY: all lib tp4 tp4_tp kvq8 tp4-kvq8 clean FORCE
+.PHONY: all lib tp3 tp4 tp4_tp kvq8 tp4-kvq8 clean FORCE
 .DELETE_ON_ERROR:
 all: lib
 lib: $(BIN)/libquartz.so
+
+# Only NemoChonk implements three-way partitioning.
+tp3:
+	$(MAKE) BIN=build/tp3 CXXFLAGS="$(CXXFLAGS) -DQZ_NC=3" ARCH_SOURCES=quartz/arch/nemochonk/nc_model.cpp lib
 
 # the 4-card library (QZ_TP=4): the arch code built for four cards, into build/tp4.
 # XCHECK=1: the fan-out check build (core/xcheck.h), into build/tp4chk
