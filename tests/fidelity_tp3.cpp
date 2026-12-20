@@ -121,6 +121,8 @@ struct Bench {
     void init(const char *path) {
         // The audit needs the optional FP16 buffers for its baseline passes.
         if (setenv("QZ_NC_ROUTER_F32", "0", 1) != 0) throw nc_error{};
+        // This audit installs its own FP16 copies alongside the full Q8 cache.
+        if (setenv("QZ_NC_FP16_KV", "0", 1) != 0) throw nc_error{};
         assert(!qz_dev_select() && qz_ncard == 3 && qz_link == QZ_LINK_HOST);
         assert(e.init(path,4096) && e.load_mtp && !e.router_f32);
         for (int c = 0; c < 3; ++c) {
@@ -279,6 +281,41 @@ void compare(Bench &b,const Sample &a,int end,bool task) {
     }
 }
 
+// Compare the original 512-row FP32 exchange against other chunk shapes
+// and wire formats. Each sample scores the same positions in the final 512
+// rows, with a fresh history, FP32 router and FP16 target KV throughout.
+void compare_prefill(Bench &b,const Sample &a,int end) {
+    const int v = b.e.hp.n_vocab;
+    std::vector<Vec> ref;
+    struct Config { int chunk, bits, overlap, conv; };
+    for (auto cfg : {Config{512,32,0,0}, {512,32,0,1}, {1024,32,1,1}, {2048,32,0,1},
+                     {2048,32,1,1}, {2048,16,0,1}, {2048,16,1,1}, {2048,8,0,1}, {2048,8,1,1}}) {
+        const bool baseline = ref.empty();
+        b.reset(Router | Cache);
+        assert(!setenv("QZ_NC_TRANSFER_BITS", std::to_string(cfg.bits).c_str(), 1));
+        b.e.overlap = cfg.overlap;
+        assert(!setenv("QZ_NC_PF_CONV", cfg.conv ? "1" : "0", 1));
+        double t=0;
+        int start=0;
+        for (int i=0; i<end; i+=cfg.chunk) {
+            start=i;
+            t+=b.chunk(a.tokens.data()+i,std::min(end-i,cfg.chunk),i);
+        }
+        Summary s;
+        Vec block;
+        for (int i=0; i<int(a.positions.size()); ++i) {
+            const int pos = a.positions[i]-start;
+            assert(pos>=0 && pos<end-start);
+            if (i%4==0) block=b.scores(pos);
+            auto x=block.data()+(i%4)*v;
+            if (baseline) ref.emplace_back(x,x+v);
+            s.add(x,ref[i].data(),v,a.answers[i],false);
+        }
+        printf("chunk %d bits %d overlap %d conv %d n %d nll %.7f KL %.7f match %d correct %d prefill %.3f s\n",
+            cfg.chunk,cfg.bits,cfg.overlap,cfg.conv,s.count,s.nll/s.count,s.kl/s.count,s.match,s.correct,t);
+    }
+}
+
 int main(int argc,char **argv) {
     setvbuf(stdout,nullptr,_IOLBF,0);
     if (argc<2 || !(vocab=qz_tok_open(argv[1]))) return 2;
@@ -287,6 +324,16 @@ int main(int argc,char **argv) {
     auto code=document("quartz/tokapi.cpp",512);
     auto longer=document("docs/architecture.md",2560);
     printf("corpus ready, %zu arithmetic cases\n",math.answers.size());
+    if (argc>2 && std::string(argv[2])=="--prefill") {
+        assert(!setenv("QZ_NC_PREFILL","2048",1));
+        assert(!setenv("QZ_NC_OVERLAP","0",1));
+        Bench pf;
+        pf.init(argv[1]);
+        puts("prose"); compare_prefill(pf,document("docs/architecture.md",2048),2048);
+        puts("code"); compare_prefill(pf,document("quartz/arch/nemochonk/nc_engine.h",2048),2048);
+        puts("sparse"); compare_prefill(pf,document("docs/architecture.md",3072),3072);
+        return 0;
+    }
     if (argc>2) return 0;
     Bench b;
     b.init(argv[1]);

@@ -25,9 +25,10 @@ struct nc_sampling {
     // Immediately after a target forward, before any subsequent draft can
     // overwrite logits. Each vocabulary shard has stride nvl, including
     // padding on the last card. The index scratch is idle after attention.
-    int pick(nc_engine &e, int row, int position, int greedy) {
-        if (!sampler) return greedy;
-        constexpr size_t bytes = QZ_TOPK_NB * QZ_TOPK * sizeof(float2);
+    void collect(nc_engine &e, int row, int count, int position) {
+        if (!sampler) return;
+        const size_t bytes = size_t(count) * QZ_TOPK_NB * QZ_TOPK * sizeof(float2);
+        if (count < 1 || count > NC_MTP_MAX_T) throw nc_error{};
         if (size_t(e.M_MAX) * e.hp.n_embd * sizeof(float) < bytes) throw nc_error{};
         for (int c = 0; c < e.TP; ++c) {
             e.on(c);
@@ -35,7 +36,15 @@ struct nc_sampling {
             const int off = c * e.nvl;
             const int valid = std::clamp(e.hp.n_vocab - off, 0, e.nvl);
             auto *out = reinterpret_cast<float2 *>(k.idx_tmp);
-            qz_topk_rows<<<QZ_TOPK_NB, 256, 0, k.st>>>(k.logits + size_t(row)*e.nvl, valid, off, out);
+            if (count == 1) {
+                qz_topk_rows<<<QZ_TOPK_NB, 256, 0, k.st>>>(k.logits + size_t(row)*e.nvl, valid, off, out);
+            } else {
+                // The final shard has padding, so stride and valid width can differ.
+                qz_topk_tab tab = {};
+                for (int i = 0; i < count; ++i) tab.p[i] = k.logits + size_t(row+i)*e.nvl;
+                sampler->tk[c].resize(NC_MTP_MAX_T * QZ_TOPK_NB * QZ_TOPK);
+                qz_topk_rows_tab<<<dim3(QZ_TOPK_NB,count), 256, 0, k.st>>>(tab, valid, off, out);
+            }
             NC_CHECK(hipGetLastError());
             NC_CHECK(hipMemcpyAsync(sampler->tk[c].data(), out, bytes, hipMemcpyDeviceToHost, k.st));
         }
@@ -44,7 +53,11 @@ struct nc_sampling {
             NC_CHECK(hipStreamSynchronize(e.C[c].st));
         }
         sampler->key0 = position;
-        return sampler->sample_row(0);
+    }
+
+    int pick(nc_engine &e, int row, int position, int greedy) {
+        collect(e, row, 1, position);
+        return sampler ? sampler->sample_row(0) : greedy;
     }
 };
 } // namespace nc

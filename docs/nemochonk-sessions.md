@@ -47,6 +47,11 @@ to the same engine. Session IDs do not provide cache isolation.
 
 The engine saves up to 24 recent checkpoints, including prompt and decode
 boundaries and selected chunk ends at 512, 8,192 and 65,536 when reached.
+With a larger `QZ_NC_PREFILL`, a long solo prompt uses the configured chunk
+limit for its first checkpoint. Prompts shorter than 1,024 tokens still
+stop at 512. This can reduce reuse for sessions sharing only a short prefix.
+The scheduler limits prefill to 512 rows per turn alongside active decode
+and stops early at agreed fork positions for simultaneous prompts.
 A shorter shared prefix without a matching checkpoint can still miss.
 When cold prompts enter together, a follower can wait for a matching chunk
 boundary in the first prompt and reuse its state. Completed pages are shared.
@@ -60,12 +65,40 @@ logical positions.
 Each checkpoint needs about 30.22 MiB of recurrent and MTP state plus its
 token keys. The host budget defaults to 4,096 MiB for these data and evicted
 pages together. It grows on demand. A spilled page saves the exact bytes
-from all three cards, about 11.97 MiB per 512 positions. The engine reclaims
+from all three cards. With MTP and Q8 draft scoring, each 512-position
+page uses about 10.05 MiB for Q8 target KV or 15.96 MiB for FP16 target KV. The engine reclaims
 inactive pages starting at the least recently used checkpoint. Under memory
 pressure it drops checkpoints. It checks Linux MemAvailable before growing
 this cache to leave 1,536 MiB of headroom. This check concerns optional
 cache allocations only. Other processes and request buffers can still consume
 memory. Restarting the process clears the cache.
+
+## Mixed precision KV
+
+```bash
+QZ_NC_FP16_KV=524288 ./run-nemochonk-tp3.sh /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+```
+
+A fresh solo request uses FP16 for the first 524,288 positions and Q8 for
+the remainder of the 1,048,576-token window. This includes generated tokens.
+The engine allocates each target KV row in one format. It keeps the draft
+block’s KV in Q8 and the eight target blocks’ index keys in FP16 throughout.
+The draft vocabulary projection has its own independent `QZ_NC_MTP_Q8_HEAD` switch.
+
+The FP16 capacity is shared. Each request prefers FP16 for its initial pages,
+then Q8. If other streams occupy the preferred pool, a new page can use the
+other format. Existing pages retain their precision on forks and reloads.
+When the matching pool cannot accommodate a cached prefix or a private
+writable tail, the scheduler can recompute a prefix. Different allocation
+patterns can change model output. Set `QZ_NC_FP16_KV=0` to use Q8 everywhere
+for target KV.
+
+At 1M capacity the 512K FP16 pool adds 2,016 MiB per card for the eight
+target layers. Keeping one index format per layer saves 1,312 MiB compared
+with the old dual-index allocation when using Q8 draft scores. The engine also
+limits index scratch to 128 MiB with an FP16 pool, down from 512 MiB, and
+sizes expert scratch to each card’s actual shard. Leave room for image
+embeddings and other processes. Reduce the FP16 pool if memory is tight.
 
 ## Monitoring
 

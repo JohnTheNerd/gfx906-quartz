@@ -34,6 +34,28 @@ int main() {
         seen.insert(x);
     }
     assert((seen == std::set<int>{10,11,12}));
+    // A verification batch uses the first position as the key base and
+    // the row as an offset. Rejected suffixes must consume no RNG state.
+    constexpr int stride = QZ_TOPK_NB * QZ_TOPK;
+    for (int c = 0; c < s.ncard; ++c) {
+        auto &tk = s.tk[c];
+        tk.resize(stride * nc::NC_MTP_MAX_T);
+        for (int row = 1; row < nc::NC_MTP_MAX_T; ++row) {
+            std::copy_n(tk.begin(), stride, tk.begin()+row*stride);
+            int id = 10+c+row*100;
+            memcpy(&tk[row*stride].y, &id, 4);
+        }
+    }
+    for (int pos = 0; pos < 128; ++pos) {
+        for (int r = 1; r < nc::NC_MTP_MAX_T; ++r) {
+            s.key0 = pos;
+            int batched = s.sample_row(r);
+            for (int c = 0; c < s.ncard; ++c) std::swap(s.tk[c][0], s.tk[c][r*stride]);
+            s.key0 = pos+r;
+            assert(s.sample_row(0) == batched);
+            for (int c = 0; c < s.ncard; ++c) std::swap(s.tk[c][0], s.tk[c][r*stride]);
+        }
+    }
     active.params.top_k = 1;
     assert(s.sample_row(0) == 10);
     active.params.top_k = 3;

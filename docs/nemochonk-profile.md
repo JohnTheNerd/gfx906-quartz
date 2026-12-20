@@ -170,6 +170,179 @@ At 800k, ordered selection alone took about 3.15–3.21 ms per layer on the thre
 
 See [the test commands](../tests/README.md#tp3-packed-projections) to reproduce the projection checks, full-model comparison and index timings.
 
+### TP3 sparse decode update
+
+On 20 December 2026 the three MI50s ran the extended index benchmark.
+The parallel selector distributes both histogram passes across workgroups,
+then assigns disjoint offsets for winners and ties in position order. Both
+selectors matched the CPU reference on all 360 checks across the cards.
+The benchmark also verified exact Q8 scores on quantized synthetic data
+with contiguous and shuffled page mappings.
+
+These are median microseconds on card 0 for selection alone on identical
+synthetic scores with three rows. The parallel column includes clearing
+scratch and building both histograms. Production verification uses FP16
+index scoring, while only draft proposals use the Q8 scorer.
+
+| Visible keys | Single workgroup per row | Parallel |
+|---:|---:|---:|
+| 4,096 | 23.04 | 29.60 |
+| 16,384 | 61.60 | 36.32 |
+| 65,536 | 208.80 | 67.20 |
+| 262,144 | 898.88 | 197.44 |
+| 800,000 | 3,151.83 | 534.56 |
+| 1,048,576 | 4,124.79 | 714.08 |
+
+The crossover depends on row count and score distribution. The default
+switches at 16,384 visible keys during decode. Prefill retains the
+single-workgroup selector. These timings exclude the rest of the model.
+See [the reproduction commands](../tests/README.md#tp3-mixed-kv-and-sparse-decode).
+
+### Uncached TP3 prefill with the 512K FP16 pool
+
+On 20 December 2026, the 1M configuration with vision loaded, native MTP,
+FP32 routing and 524,288 FP16 target KV positions gave the following
+medians. Each length had three distinct text inputs with zero cached tokens
+after a 512-token warmup. The [test](../tests/README.md#tp3-mixed-kv-and-sparse-decode)
+uses the lengths in [upstream PR 48](https://github.com/iacopPBK/gfx906-quartz/pull/48).
+Prompt contents and hardware differ.
+
+| Prompt tokens | TP3 prefill ms | TP3 tokens/s | Reported TP4 tokens/s |
+|---:|---:|---:|---:|
+| 1,847 | 1,662.49 | 1,111 | 3,186 |
+| 4,866 | 4,453.01 | 1,093 | 2,676 |
+
+By default TP3 processes 512 tokens per chunk and exchanges FP32 activations through
+pinned host memory. TP4 can use larger chunks, direct Q4 transfers overlapping
+computation and Q8 dense projections. The shorter prompt fits entirely
+within the 2,048-key dense attention window on both systems. Parallel sparse
+top-K during decode cannot explain the prefill difference.
+
+### Larger TP3 chunks and overlapping host transfers
+
+On the same machine, `QZ_NC_PREFILL=2048 QZ_NC_OVERLAP=1` divides a large
+chunk into two microbatches. The first microbatch records a same-device
+event. The host queues independent work on the compute stream before
+waiting for the transfer streams. GPU 1 sums FP32 contributions in the
+original order. The second microbatch reuses the first's mixer and expert
+workspace. The pinned transfer buffer takes 36 MiB.
+
+These are median tokens/s over three uncached text prompts per length and
+transfer format. The scheduler and checkpoint cache were enabled, with the
+1M context, 512K FP16 pool, vision and MTP loaded. The inputs are synthetic
+and vary across runs. Use the [transfer sweep](../tests/README.md#tp3-mixed-kv-and-sparse-decode)
+to reproduce the larger chunk rows.
+
+| Prompt | 512 FP32 baseline | 2,048 FP32 | 2,048 FP16 | 2,048 Q8 |
+|---:|---:|---:|---:|---:|
+| 1,847 | 1,111 | 1,651 | 1,697 | 1,943 |
+| 4,866 | 1,093 | 1,529 | 1,589 | 1,760 |
+
+Forcing a 512-token checkpoint at the start of long prompts reduced the
+2,048-row FP32 medians to 1,415 and 1,454 tokens/s. The scheduler now
+uses the [larger first checkpoint](nemochonk-sessions.md) for long solo
+inputs. The earlier exploratory sweep with checkpoints disabled measured
+1,459 tokens/s at 1,847 tokens with a single 2,048-row FP32 chunk and
+1,684 with overlap. Those two rates are single observations.
+
+The experimental compressed modes publish one contribution per GPU and
+sum in rank order on every card. The [fidelity comparison](nemochonk-fidelity.md#tp3-prefill-transfer-comparison)
+found some changes in top predictions. A standalone GPU check also found
+intermittent data errors on one of the three cards, including in integer
+copies. Treat the throughput numbers as timings only.
+
+## TP3 FP32 relay on a split PCIe topology
+
+Two gfx906 cards (logical ranks 0 and 1) shared a PCIe switch with working
+bidirectional peer access. Rank 2 had a separate upstream link and no peer
+access. The host relay sends 4 KiB stripes through pinned RAM to rank 2,
+which sums them on the GPU in rank order and publishes the results. This
+lets communication start while the other microbatch is still computing.
+The hybrid path instead reduces on rank 1 and exchanges data with rank 0
+by writing directly into peer VRAM.
+
+| `QZ_NC_RELAY` | Median prefill (tokens/s) | Retrieval prefill (tokens/s) | Aggregate decode (tokens/s) |
+| --- | ---: | ---: | ---: |
+| `0` | 1,547.8 | 1,554.8 | 107.9 |
+| `host` | 1,823.9 | 1,887.1 | 111.6 |
+| `hybrid` | 1,536.0 | 1,588.8 | 111.1 |
+
+These are local measurements with a 32-block relay, NemoChonk Nano 95B A7B MXFP4, native
+MTP with Q8 draft scoring, a 1,048,576-token capacity, a shared 524,288-token
+FP16 KV pool, vision loaded, overlap and 2,048-token chunks. The
+[benchmark](../tests/README.md#tp3-relay-comparison) disabled prompt reuse.
+Each mode ran three 4,866-token prefills, one 5,911-token retrieval and
+three 160-token generations after warmup. Every generated ID matched
+across modes. Decode depends on the prompt and MTP acceptance.
+
+In a separate 12 MiB write test from rank 0, median throughput was
+9.76 GB/s to peer VRAM and 14.14 GB/s to pinned RAM. Peer access alone
+doesn't predict which route wins on a given machine.
+
+### Tuning chunk size and transfer parallelism
+
+With 2,048-token chunks, reducing the number of concurrent host relay
+blocks from 32 to 16 raised prefill from 1,801–1,812 to 1,870 tokens/s
+on one repeated 4,866-token prompt. Increasing to 64 blocks dropped it
+to 1,585. The host path now uses up to 16 blocks. Hybrid still uses 32.
+
+With prompt checkpoints enabled and 16 blocks, 2,560-token chunks let
+the same three 4,866-token prompts finish in two passes. Median prefill
+reached 2,001 tokens/s. The third prompt predicted token 34 instead of
+1476. The comparison stopped at this mismatch. Treat 2,560 as experimental
+when comparing outputs across chunk sizes. A separate 3,072-token
+prototype left just 164 MiB free on the tightest GPU after text prefill
+with vision loaded, so this size is unavailable in the launcher build.
+
+The final local run used 16 host relay blocks, 2,048-token chunks and
+prompt checkpoints enabled. The eight original requests had zero cached
+tokens and matched all baseline output IDs. Median prefill was 1,844.9
+tokens/s, retrieval prefill was 1,893.9 and aggregate decode was 109.7.
+Two subsequent retrieval replays reused all 5,911 input tokens and matched
+the uncached result. A 1,540 × 1,540 image encoded successfully with
+453 MiB free on the tightest card afterward.
+
+## TP3 decode and sampling
+
+On 20 December 2026 the 95B model ran with the 16-block host relay,
+2,048-token chunks, FP32 transfers, 1M capacity, the 512K FP16 pool,
+adaptive MTP, and vision loaded. Prompt checkpoints were disabled. A
+test build switched kernels between requests, rotating the order across
+three 160-token generations. The results count 477 timed tokens per
+column. The first token of each generation belongs to prefill.
+
+| Implementation | Greedy tokens/s | Sampled tokens/s |
+| --- | ---: | ---: |
+| Original | 111.82 | 107.33 |
+| Specialized expert selection only | 114.06 | — |
+| All three MoE changes | 117.97 | 112.93 |
+| MoE changes and batched sampling | 117.97 | 114.90 |
+
+The greedy path skips sampling. Its last two table entries share the
+same measurement. Sampled requests used temperature 0.7, top-k 20,
+top-p 0.95, min-p 0 and seeds 16, 17 and 18. Token IDs and round counts
+matched across implementations within each sampling mode. Individual
+rates depend on how many drafts the target accepts.
+
+Separate runs of the original and final launcher libraries yielded
+112.30 → 118.08 tokens/s greedy and 107.65 → 114.77 sampled. All
+1,188 generated IDs matched across nine requests including warmup,
+a longer prompt and a plain decode check. The final run recorded seven
+new correctable UMC errors on GPU 0, zero uncorrectable errors and no
+listed bad pages. The earlier rotating comparison and the separate
+logit check had zero UMC counter increases. Matching outputs on these
+inputs do not establish hardware reliability.
+
+`QZ_NC_DECODE_MOE=1` shares FP32 router weights across verification rows,
+specializes selection for ten of 512 experts, and divides each expert
+down projection between two groups. Each group computes independent
+expert contributions. Combining them in the original order preserves
+the FP32 accumulation. `QZ_NC_BATCH_SAMPLE=1` collects candidates for
+all verification rows in one GPU pass per card. The CPU uses the same
+sampling chain and draws only through the first rejected draft.
+See the [score comparison](nemochonk-fidelity.md#tp3-decode-comparison)
+and [benchmark commands](../tests/README.md#tp3-relay-comparison).
+
 ## Reproduce
 
 Run from the repository root with ROCm 7.2.4. The **full trace requires exclusive use of the three GPUs**. Do not launch a second copy of the model alongside the server. Use an empty output directory for each trace. The driver prints counts and timings only. Set `QZ_NC_PACKED=0` for the old projection path. The new selector remains active for TP3.

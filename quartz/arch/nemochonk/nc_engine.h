@@ -44,6 +44,7 @@ static __global__ void __launch_bounds__(64) k_nc_gdp_out_norm_pf_q8(
 #include "core/nc.h"
 #if QZ_NC == 3
 #include "nc_tp3.h"
+#include "nc_tp3_index.h"
 #endif
 #include "loader.h"
 #include "mem.h"
@@ -240,8 +241,16 @@ struct nc_card {
 
 struct nc_engine {
     static constexpr int TP = QZ_NC;
-    // TP3 uses three 512 x 3072 FP32 vectors (18 MiB).
+    // M_MAX bounds one mix/FFN pass. With host overlap, only the residual
+    // streams and token metadata span both microbatches.
+#if QZ_NC == 3
+    int M_MAX = 512;
+    int chunk_rows = 512;
+    bool overlap = false;
+#else
     static constexpr int M_MAX = TP == 4 ? 4096 : 512;
+    static constexpr int chunk_rows = M_MAX;
+#endif
 
     struct shard { int start, size; };
     // Split whole heads or expert tiles, assigning the remainder to the first cards.
@@ -254,11 +263,14 @@ struct nc_engine {
     hparams hp;
     nc_card C[TP];
     int capacity = 0;
+    int fp_kv_rows = 0; // physical prefix of the target pool, rounded to whole pages
+    bool draft_index_q8 = false;
     // rocBLAS rounds each index column to 64 rows. Include that padding in
     // the score and dot-product strips even for a non-aligned context limit.
     size_t index_stride() const { return (size_t(capacity) + 63) & ~size_t(63); }
     size_t index_scratch() const {
-        return std::max(4 * index_stride(), std::min<size_t>(768 * index_stride(), 134217728));
+        const size_t limit = fp_kv_rows ? 33554432 : 134217728; // 128 or 512 MiB
+        return std::max(4 * index_stride(), std::min(768 * index_stride(), limit));
     }
     int nvl = 0;       // vocab rows per card
     int h_att_loc = 0; // maximum local Q heads (uniform in TP4 graph paths)
@@ -286,14 +298,27 @@ struct nc_engine {
     nc_host_exchange * exchange = nullptr;
     nc_host_exchange * exchange_host = nullptr;
     uint32_t round = 0;
+    nc_relay *relay = nullptr;
+    float4 *inbox[2] = {};
+    uint32_t relay_round = 0;
     bool fast_decode = true;
+    bool parallel_topk = false;
     bool packed_verify = true;
     bool packed_group = true;
-    static constexpr int bulk_max = M_MAX * 3072;
+    bool decode_moe = false;
+    bool batch_sample = false;
+    int bulk_max = 512 * 3072;
+    int transfer_bits = 32;
+    int bank = 0;
+    int prefill_bits() const {
+        const int bits = qz_env_int("QZ_NC_TRANSFER_BITS", 32);
+        return bits == 8 || bits == 16 ? bits : 32;
+    }
     float * bulk = nullptr;
     float * bulk_host = nullptr;
 
     void init_decode() {
+        bulk_max = M_MAX * 3072;
         if (qz_link == QZ_LINK_HOST) {
             void * staging = nullptr;
             NC_CHECK(qz_xalloc(&staging, TP * bulk_max * sizeof(float), 0, "nc bulk"));
@@ -301,6 +326,9 @@ struct nc_engine {
             bulk_host = static_cast<float *>(qz_mem_host_of(staging));
         }
         fast_decode = qz_env_int("QZ_NC_FAST_DECODE", 1) != 0;
+        decode_moe = fast_decode && qz_env_int("QZ_NC_DECODE_MOE", 0);
+        batch_sample = qz_env_int("QZ_NC_BATCH_SAMPLE", 0) != 0;
+        parallel_topk = qz_env_int("QZ_NC_PARALLEL_TOPK", 1) != 0;
         if (!fast_decode || qz_link != QZ_LINK_HOST || !qz_env_int("QZ_NC_HOST_SUM", 1)) return;
         void * ptr = nullptr;
         if (qz_xalloc(&ptr, sizeof(nc_host_exchange), 0, "nc decode") != hipSuccess) {
@@ -309,6 +337,37 @@ struct nc_engine {
         }
         exchange = static_cast<nc_host_exchange *>(ptr);
         exchange_host = static_cast<nc_host_exchange *>(qz_mem_host_of(ptr));
+        const char *mode = qz_env_str("QZ_NC_RELAY");
+        if (!mode || !strcmp(mode, "0")) return;
+        const bool hybrid = !strcmp(mode, "hybrid");
+        if (!hybrid && strcmp(mode, "host")) {
+            fprintf(stderr, "nemochonk: QZ_NC_RELAY expects 0, host or hybrid\n");
+            throw nc_error{};
+        }
+        if (hybrid && !qz_dev_peer(C[0].dev, C[1].dev)) {
+            fprintf(stderr, "nemochonk: hybrid needs peer access between the first two ranks, using host relay\n");
+        } else if (hybrid) {
+            for (int c : {0, 1}) {
+                on(c);
+                hipError_t status = hipDeviceEnablePeerAccess(C[1-c].dev, 0);
+                if (status == hipErrorPeerAccessAlreadyEnabled) (void) hipGetLastError();
+                else NC_CHECK(status);
+                NC_CHECK(qz_dmalloc_uncached(&inbox[c], nc_relay::blocks * 256 * sizeof(float4), "nc relay"));
+            }
+        }
+        NC_CHECK(qz_xalloc(&ptr, sizeof(nc_relay), 0, "nc relay"));
+        relay = static_cast<nc_relay *>(ptr);
+        fprintf(stderr, "nemochonk: TP3 FP32 relay=%s\n", inbox[0] ? "hybrid" : "host");
+    }
+
+    void check_exchange() {
+        if (exchange_host && exchange_host->failed) {
+            fprintf(stderr, "nemochonk: TP3 reduction timed out, disabling fast exchange\n");
+            exchange_host = nullptr;
+            (void) qz_xfree(exchange);
+            exchange = nullptr;
+            throw nc_error{};
+        }
     }
 #endif
 
@@ -317,6 +376,9 @@ struct nc_engine {
             if (hipSetDevice(C[c].dev) != hipSuccess) continue;
             (void) hipDeviceSynchronize();
             auto & K = C[c];
+#if QZ_NC == 3
+            if (c < 2 && inbox[c]) (void) qz_dfree(inbox[c]);
+#endif
             for (auto & t : K.L.ts) {
                 if (t.shared) continue;
                 if (t.host) { if (t.vals) (void) qz_host_free(t.vals); if (t.scal) (void) qz_host_free(t.scal); }
@@ -401,6 +463,7 @@ struct nc_engine {
             if (K.st) (void) hipStreamDestroy(K.st);
         }
 #if QZ_NC == 3
+        if (relay) (void) qz_xfree(relay);
         if (exchange) (void) qz_xfree(exchange);
         if (bulk) (void) qz_xfree(bulk);
 #endif
@@ -477,6 +540,15 @@ struct nc_engine {
 
         // TP3 uses the native indexed MTP layer with its own KV cache.
         if constexpr (TP == 3) {
+#if QZ_NC == 3
+            const bool can_overlap = qz_link == QZ_LINK_HOST && qz_env_int("QZ_NC_OVERLAP", 0);
+            chunk_rows = std::clamp(qz_env_int("QZ_NC_PREFILL", 512), 512, can_overlap ? 2560 : 2048) / 512 * 512;
+            overlap = can_overlap && chunk_rows >= 1024;
+            M_MAX = overlap ? chunk_rows / 2 : chunk_rows;
+#endif
+            const int requested = std::clamp(qz_env_int("QZ_NC_FP16_KV", 0), 0, capacity);
+            fp_kv_rows = ((requested + nc_page_size - 1) / nc_page_size) * nc_page_size;
+            draft_index_q8 = qz_env_int("QZ_NC_MTP_Q8_INDEX", 1) != 0;
             router_f32 = qz_env_int("QZ_NC_ROUTER_F32", 1) != 0;
             load_mtp = hp.n_nextn == 1 && !hp.is_recr[hp.n_layer] && hp.n_ff_exp[hp.n_layer] > 0 &&
                        qz_env_int("QZ_NC_MTP", 1) > 0;
@@ -730,16 +802,28 @@ struct nc_engine {
                     l.idx_q_b      = get_w(K.L, p + "indexer.attn_q_b.weight", !l.is_mtp);
                     l.idx_k        = get_w(K.L, p + "indexer.attn_k.weight",   !l.is_mtp);
                     l.idx_proj     = get_w(K.L, p + "indexer.proj.weight",     !l.is_mtp);
-                    // Q8_0 KV cache only (drops duplicate FP16 K/V buffers: saves 5.5 GiB/card at 512k ctx!).
-                    // FP16 ikc (128-dim) is retained for 16 TFLOPS rocBLAS prefill DSA scoring.
                     const size_t kv_rows = TP == 3 ? ((capacity + nc_page_size - 1) / nc_page_size) * nc_page_size : capacity;
-                    NC_CHECK(qz_dmalloc(&K.ikc[il], kv_rows * hp.idx_head_dim * sizeof(__half), "nc idx"));
-                    NC_CHECK(qz_dmalloc(&K.ikc_q8[il], kv_rows * hp.idx_head_dim * sizeof(int8_t), "nc idx q8"));
-                    NC_CHECK(qz_dmalloc(&K.ikc_qs[il], kv_rows * sizeof(float), "nc idx qs"));
-                    NC_CHECK(qz_dmalloc(&K.kc_q8[il], kv_rows * hp.head_dim * sizeof(int8_t), "nc kv q8"));
-                    NC_CHECK(qz_dmalloc(&K.kc_qs[il], kv_rows * sizeof(float), "nc kv qs"));
-                    NC_CHECK(qz_dmalloc(&K.vc_q8[il], kv_rows * hp.head_dim * sizeof(int8_t), "nc kv q8"));
-                    NC_CHECK(qz_dmalloc(&K.vc_qs[il], kv_rows * sizeof(float), "nc kv qs"));
+                    // TP3 target prefill and verification always use FP16 index keys.
+                    // Block 40 only scores drafts, so it needs exactly one format too.
+                    const bool q8_index = l.is_mtp && draft_index_q8;
+                    if (!q8_index)
+                        NC_CHECK(qz_dmalloc(&K.ikc[il], kv_rows * hp.idx_head_dim * sizeof(__half), "nc idx"));
+                    if (TP != 3 || q8_index) {
+                        NC_CHECK(qz_dmalloc(&K.ikc_q8[il], kv_rows * hp.idx_head_dim * sizeof(int8_t), "nc idx q8"));
+                        NC_CHECK(qz_dmalloc(&K.ikc_qs[il], kv_rows * sizeof(float), "nc idx qs"));
+                    }
+                    const size_t fp = l.is_mtp ? 0 : fp_kv_rows;
+                    const size_t q8 = kv_rows - fp;
+                    if (fp) {
+                        NC_CHECK(qz_dmalloc(&K.kc[il], fp * hp.head_dim * sizeof(__half), "nc kv fp16"));
+                        NC_CHECK(qz_dmalloc(&K.vc[il], fp * hp.head_dim * sizeof(__half), "nc kv fp16"));
+                    }
+                    if (q8) {
+                        NC_CHECK(qz_dmalloc(&K.kc_q8[il], q8 * hp.head_dim * sizeof(int8_t), "nc kv q8"));
+                        NC_CHECK(qz_dmalloc(&K.kc_qs[il], q8 * sizeof(float), "nc kv qs"));
+                        NC_CHECK(qz_dmalloc(&K.vc_q8[il], q8 * hp.head_dim * sizeof(int8_t), "nc kv q8"));
+                        NC_CHECK(qz_dmalloc(&K.vc_qs[il], q8 * sizeof(float), "nc kv qs"));
+                    }
                 }
                 if (l.has_ffn) {
                     l.ffn_norm = get_f(K.L, p + "ffn_norm.weight");
@@ -775,12 +859,12 @@ struct nc_engine {
             const int g_max = h_ssm_loc * 64;
             const int conv_c = h_ssm_loc * (128 + 3 * 128 + 3 * 64);
 
-            NC_CHECK(qz_dmalloc(&K.toks_d,    (size_t) M_MAX * sizeof(int32_t), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.irow_d,    (size_t) M_MAX * sizeof(int32_t), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.streams,   (size_t) M_MAX * 3 * D * sizeof(float), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.cur,       (size_t) M_MAX * D * sizeof(float), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.shortcut,  (size_t) M_MAX * D * sizeof(float), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.upd,       (size_t) M_MAX * D * sizeof(float), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.toks_d,    (size_t) chunk_rows * sizeof(int32_t), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.irow_d,    (size_t) chunk_rows * sizeof(int32_t), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.streams,   (size_t) chunk_rows * 3 * D * sizeof(float), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.cur,       (size_t) chunk_rows * D * sizeof(float), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.shortcut,  (size_t) chunk_rows * D * sizeof(float), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.upd,       (size_t) chunk_rows * D * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.peer_buf,  (size_t) M_MAX * D * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.q_buf,     (size_t) M_MAX * q_max * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.k_buf,     (size_t) M_MAX * k_max * sizeof(float), "nc scratch"));
@@ -813,10 +897,20 @@ struct nc_engine {
             NC_CHECK(qz_dmalloc(&K.latent,    (size_t) M_MAX * hp.moe_latent * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.routed,    (size_t) M_MAX * hp.moe_latent * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.routed_peer,(size_t) M_MAX * hp.moe_latent * sizeof(float), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.moe_mid,   (size_t) M_MAX * hp.n_expert_used * max_ff_loc * sizeof(float), "nc scratch"));
+            // The tiled kernels store half-precision latent outputs per expert.
+            // The fidelity audit also uses this buffer for full-width FP32 activations.
+            int exp_width = max_ff_loc;
+            size_t slot_bytes = max_ff_loc * sizeof(float);
+            if constexpr (TP == 3) {
+                exp_width = split(*std::max_element(hp.n_ff_exp.begin(), hp.n_ff_exp.end()), c, expert_tile).size;
+#ifndef QZ_NC_FIDELITY_TEST
+                slot_bytes = hp.moe_latent * sizeof(__half);
+#endif
+            }
+            NC_CHECK(qz_dmalloc(&K.moe_mid, (size_t) M_MAX * hp.n_expert_used * slot_bytes, "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.ffn_mid,   (size_t) M_MAX * max_ff_loc * sizeof(float), "nc scratch"));
             const size_t lat_q_elems = (size_t) M_MAX * hp.moe_latent;
-            const size_t mid_q_elems = (size_t) M_MAX * hp.n_expert_used * max_ff_loc;
+            const size_t mid_q_elems = (size_t) M_MAX * hp.n_expert_used * exp_width;
             const size_t max_q_elems = lat_q_elems + mid_q_elems;
             NC_CHECK(qz_dmalloc(&K.aq,        max_q_elems * sizeof(int8_t), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.as,        (max_q_elems / 32) * sizeof(float), "nc scratch"));
@@ -854,24 +948,26 @@ struct nc_engine {
             NC_CHECK(qz_dmalloc(&K.argmax_v,  (size_t) result_rows * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.argmax_i,  (size_t) result_rows * sizeof(int32_t), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.meta_d,    3 * sizeof(int32_t), "nc scratch"));
-            NC_CHECK(hipHostMalloc(&K.toks_h,    (size_t) M_MAX * sizeof(int32_t), hipHostMallocDefault));
-            NC_CHECK(hipHostMalloc(&K.irow_h,    (size_t) M_MAX * sizeof(int32_t), hipHostMallocDefault));
+            NC_CHECK(hipHostMalloc(&K.toks_h,    (size_t) chunk_rows * sizeof(int32_t), hipHostMallocDefault));
+            NC_CHECK(hipHostMalloc(&K.irow_h,    (size_t) chunk_rows * sizeof(int32_t), hipHostMallocDefault));
             NC_CHECK(hipHostMalloc(&K.meta_h,    3 * sizeof(int32_t), hipHostMallocDefault));
             NC_CHECK(hipHostMalloc(&K.argmax_vh, (size_t) result_rows * sizeof(float), hipHostMallocDefault));
             NC_CHECK(hipHostMalloc(&K.argmax_ih, (size_t) result_rows * sizeof(int32_t), hipHostMallocDefault));
-            const size_t sdma_bytes = (size_t) M_MAX * D / 2 + ((size_t) M_MAX * D / 32) * sizeof(__half);
-            NC_CHECK(qz_dmalloc(&K.sdma_out, sdma_bytes, "nc sdma"));
-            for (int h = 0; h < 2; ++h) {
-                for (int s = 0; s < 2; ++s) {
-                    NC_CHECK(qz_dmalloc_uncached(&K.ar_in[h][s], (size_t) NC_MTP_MAX_T * D * sizeof(uint16_t), "nc p2p"));
-                    NC_CHECK(qz_dmalloc_uncached(&K.ar_flag[h][s], 32 * sizeof(uint32_t), "nc p2p"));
-                    NC_CHECK(hipMemset(K.ar_flag[h][s], 0, 32 * sizeof(uint32_t)));
+            if constexpr (TP != 3) {
+                const size_t sdma_bytes = (size_t) M_MAX * D / 2 + ((size_t) M_MAX * D / 32) * sizeof(__half);
+                NC_CHECK(qz_dmalloc(&K.sdma_out, sdma_bytes, "nc sdma"));
+                for (int h = 0; h < 2; ++h) {
+                    for (int s = 0; s < 2; ++s) {
+                        NC_CHECK(qz_dmalloc_uncached(&K.ar_in[h][s], (size_t) NC_MTP_MAX_T * D * sizeof(uint16_t), "nc p2p"));
+                        NC_CHECK(qz_dmalloc_uncached(&K.ar_flag[h][s], 32 * sizeof(uint32_t), "nc p2p"));
+                        NC_CHECK(hipMemset(K.ar_flag[h][s], 0, 32 * sizeof(uint32_t)));
+                    }
                 }
-            }
-            for (int h = 0; h < 4; ++h) {
-                for (int s = 0; s < 4; ++s) {
-                    NC_CHECK(hipEventCreateWithFlags(&K.ev_ar[h][s], hipEventDisableTiming));
-                    NC_CHECK(qz_dmalloc(&K.sdma_in[h][s], sdma_bytes, "nc sdma"));
+                for (int h = 0; h < 4; ++h) {
+                    for (int s = 0; s < 4; ++s) {
+                        NC_CHECK(hipEventCreateWithFlags(&K.ev_ar[h][s], hipEventDisableTiming));
+                        NC_CHECK(qz_dmalloc(&K.sdma_in[h][s], sdma_bytes, "nc sdma"));
+                    }
                 }
             }
             // In-place BF16 -> FP16 conversion of all 2D trunk weights + output (0 extra VRAM, native fdot2 + zero prefill weight convert!)
@@ -1126,6 +1222,10 @@ struct nc_engine {
         if (pe && atoi(pe) > 0) { prof_left = atoi(pe); pf_prof_left = 1; }
 #if QZ_NC == 3
         init_decode();
+        fprintf(stderr, "nemochonk: TP3 chunk=%d workspace=%d overlap=%d prefill transfer bits=%d\n",
+                chunk_rows, M_MAX, overlap, prefill_bits());
+        fprintf(stderr, "nemochonk: TP3 FP16 KV rows=%d draft index=%s parallel top-k=%d\n",
+                fp_kv_rows, load_mtp ? (draft_index_q8 ? "Q8" : "FP16") : "off", int(parallel_topk));
         if (load_mtp) {
             for (const auto & card : C) {
                 const auto & l = card.ly[hp.n_layer];
@@ -1280,14 +1380,33 @@ struct nc_engine {
         }
     }
 
+#if QZ_NC == 3
+    void relay_sum(float *buf[TP], int n, bool ar) {
+        // Fewer waiting blocks leave more CUs for concurrent compute on the host path.
+        const int limit = inbox[0] ? nc_relay::blocks : 16;
+        const int blocks = std::min(limit, (n + 1023) / 1024);
+        for (int c = 0; c < TP; ++c) {
+            on(c);
+            hipStream_t st = ar ? C[c].st_ar : C[c].st;
+            k_nc_relay_sum<<<blocks, 256, 0, st>>>(
+                (float4 *)buf[c], relay, &exchange->failed, c, n/4, relay_round+1,
+                c < 2 ? inbox[c] : nullptr, c < 2 ? inbox[1-c] : nullptr, inbox[0] ? 1 : 2);
+        }
+        const int stride = blocks * 1024;
+        relay_round += (n + stride - 1) / stride;
+    }
+#endif
+
     void reduce_rows(float * buf[TP], float * tmp[TP], int n, bool decode) {
 #if QZ_NC == 3
         // Short uncached tails fit the same bounded mailbox as verification.
         if ((decode || packed_verify) && exchange && n <= result_rows * 3072 && n % 4 == 0) {
+            if (inbox[0] && n >= 6144) return relay_sum(buf, n, false);
+            const int blocks = relay ? (n + 1023) / 1024 : 1;
             ++round;
             for (int c = 0; c < TP; ++c) {
                 on(c);
-                k_nc_host_sum<<<1, 256, 0, C[c].st>>>((float4 *) buf[c], exchange, c, n / 4, round);
+                k_nc_host_sum<<<blocks, 256, 0, C[c].st>>>((float4 *) buf[c], exchange, c, n / 4, round);
             }
             return;
         }
@@ -1300,23 +1419,59 @@ struct nc_engine {
     // cross-device event visibility for large SDMA transfers on gfx906.
     // Each peer's upload from the previous round precedes its next download,
     // so both peers finish reading the result slot before it is overwritten.
-    void bulk_sum(float * buf[TP], int n) {
+    void bulk_sum(float *buf[TP], float *tmp[TP], int n, bool ar) {
+        if (relay && exchange && transfer_bits == 32) return relay_sum(buf, n, ar);
+        auto stream = [&](int c) { return ar ? C[c].st_ar : C[c].st; };
+        if ((transfer_bits == 16 || transfer_bits == 8) && n % 32 == 0) {
+            // One slot per GPU per bank. Each publish is ordered after the
+            // previous read on its stream, so the barrier also retires reads
+            // from the opposite bank before the next reuse.
+            bank ^= 1;
+            const int stride = bulk_max / 2;
+            const int start = bank * 3 * stride;
+            const bool q8 = transfer_bits == 8;
+            const size_t bytes = q8 ? n + n/32 * sizeof(float) : n * sizeof(__half);
+            for (int c = 0; c < TP; ++c) {
+                on(c);
+                if (q8)
+                    k_nc_quant_q8<<<(n+255)/256, 256, 0, stream(c)>>>(
+                        buf[c], (int8_t *) tmp[c], tmp[c] + n/4, n, 1);
+                else
+                    k_nc_f32_to_f16<<<(n/4+255)/256, 256, 0, stream(c)>>>(buf[c], (__half *) tmp[c], n);
+                NC_CHECK(hipMemcpyAsync(bulk_host + start + c*stride, tmp[c], bytes,
+                                        hipMemcpyDeviceToHost, stream(c)));
+            }
+            for (int c = 0; c < TP; ++c) {
+                on(c);
+                NC_CHECK(hipStreamSynchronize(stream(c)));
+            }
+            for (int c = 0; c < TP; ++c) {
+                on(c);
+                const float *p[TP];
+                for (int i = 0; i < TP; ++i) p[i] = c == i ? tmp[i] : bulk + start + i*stride;
+                if (q8)
+                    k_nc_tp3_gather<true><<<(n/4+255)/256, 256, 0, stream(c)>>>(buf[c], p[0], p[1], p[2], n);
+                else
+                    k_nc_tp3_gather<false><<<(n/4+255)/256, 256, 0, stream(c)>>>(buf[c], p[0], p[1], p[2], n);
+            }
+            return;
+        }
         const size_t bytes = n * sizeof(float);
         for (int c : {0, 2}) {
             on(c);
-            NC_CHECK(hipMemcpyAsync(bulk_host + c * bulk_max, buf[c], bytes, hipMemcpyDeviceToHost, C[c].st));
+            NC_CHECK(hipMemcpyAsync(bulk_host + c * bulk_max, buf[c], bytes, hipMemcpyDeviceToHost, stream(c)));
         }
         for (int c : {0, 2}) {
             on(c);
-            NC_CHECK(hipStreamSynchronize(C[c].st));
+            NC_CHECK(hipStreamSynchronize(stream(c)));
         }
         on(1);
-        k_nc_bulk_sum<<<(n/4 + 255) / 256, 256, 0, C[1].st>>>(
+        k_nc_bulk_sum<<<(n/4 + 255) / 256, 256, 0, stream(1)>>>(
             (float4 *) buf[1], (float4 *) bulk, n/4, bulk_max/4);
-        NC_CHECK(hipStreamSynchronize(C[1].st));
+        NC_CHECK(hipStreamSynchronize(stream(1)));
         for (int c : {0, 2}) {
             on(c);
-            NC_CHECK(hipMemcpyAsync(buf[c], bulk_host + bulk_max, bytes, hipMemcpyHostToDevice, C[c].st));
+            NC_CHECK(hipMemcpyAsync(buf[c], bulk_host + bulk_max, bytes, hipMemcpyHostToDevice, stream(c)));
         }
     }
 #endif
@@ -1449,7 +1604,7 @@ struct nc_engine {
         }
 #if QZ_NC == 3
         if (bulk && n <= bulk_max && n % 4 == 0) {
-            bulk_sum(buf, n);
+            bulk_sum(buf, tmp, n, use_ar_stream);
             return;
         }
 #endif
@@ -1895,11 +2050,11 @@ struct nc_engine {
                 k_nc_rmsnorm<<<1, 256, 0, K.st>>>(K.mtp_x, ml.attn_norm, K.mtp_x, D, hp.rms_eps, 1);
                 gemm(c, K.mtp_x, ml.wk, K.k_buf, 1, 1.0f, false);
                 gemm(c, K.mtp_x, ml.wv, K.v_buf, 1, 1.0f, true);
-                if (ml.idx_k.v && K.ikc[ml_idx]) {
+                if (ml.idx_k.v) {
                     gemm(c, K.mtp_x, ml.idx_k, K.idx_k, 1, 1.0f, true);
                     k_nc_layernorm<<<1, 256, 0, K.st>>>(K.idx_k, ml.idx_k_norm, ml.idx_k_norm_b, K.idx_k, hp.idx_head_dim, hp.ln_eps, 1);
                 }
-                k_nc_kv_store<<<1, 256, 0, K.st>>>(K.k_buf, K.v_buf, (ml.idx_k.v && K.ikc[ml_idx]) ? K.idx_k : nullptr, K.kc[ml_idx], K.vc[ml_idx], (ml.idx_k.v && K.ikc[ml_idx]) ? K.ikc[ml_idx] : nullptr, p0 - 1, nullptr, hp.head_dim, hp.idx_head_dim, 1, K.ikc_q8[ml_idx], K.ikc_qs[ml_idx], K.kc_q8[ml_idx], K.kc_qs[ml_idx], K.vc_q8[ml_idx], K.vc_qs[ml_idx], lane ? lane->map[c] : nullptr);
+                k_nc_kv_store<<<1, 256, 0, K.st>>>(K.k_buf, K.v_buf, ml.idx_k.v ? K.idx_k : nullptr, K.kc[ml_idx], K.vc[ml_idx], K.ikc[ml_idx], p0 - 1, nullptr, hp.head_dim, hp.idx_head_dim, 1, K.ikc_q8[ml_idx], K.ikc_qs[ml_idx], K.kc_q8[ml_idx], K.kc_qs[ml_idx], K.vc_q8[ml_idx], K.vc_qs[ml_idx], lane ? lane->map[c] : nullptr);
             }
             // Populate positions p0 .. p0 + m - 2 in <=512-row sub-batches
             const int nm = m - 1;
@@ -1918,11 +2073,11 @@ struct nc_engine {
                 k_nc_rmsnorm<<<b, 256, 0, K.st>>>(K.cur, ml.attn_norm, K.cur, D, hp.rms_eps, b);
                 gemm(c, K.cur, ml.wk, K.k_buf, b, 1.0f, false);
                 gemm(c, K.cur, ml.wv, K.v_buf, b, 1.0f, true);
-                if (ml.idx_k.v && K.ikc[ml_idx]) {
+                if (ml.idx_k.v) {
                     gemm(c, K.cur, ml.idx_k, K.idx_k, b, 1.0f, true);
                     k_nc_layernorm<<<b, 256, 0, K.st>>>(K.idx_k, ml.idx_k_norm, ml.idx_k_norm_b, K.idx_k, hp.idx_head_dim, hp.ln_eps, b);
                 }
-                k_nc_kv_store<<<b, 256, 0, K.st>>>(K.k_buf, K.v_buf, (ml.idx_k.v && K.ikc[ml_idx]) ? K.idx_k : nullptr, K.kc[ml_idx], K.vc[ml_idx], (ml.idx_k.v && K.ikc[ml_idx]) ? K.ikc[ml_idx] : nullptr, p0 + off, nullptr, hp.head_dim, hp.idx_head_dim, b, K.ikc_q8[ml_idx], K.ikc_qs[ml_idx], K.kc_q8[ml_idx], K.kc_qs[ml_idx], K.vc_q8[ml_idx], K.vc_qs[ml_idx], lane ? lane->map[c] : nullptr);
+                k_nc_kv_store<<<b, 256, 0, K.st>>>(K.k_buf, K.v_buf, ml.idx_k.v ? K.idx_k : nullptr, K.kc[ml_idx], K.vc[ml_idx], K.ikc[ml_idx], p0 + off, nullptr, hp.head_dim, hp.idx_head_dim, b, K.ikc_q8[ml_idx], K.ikc_qs[ml_idx], K.kc_q8[ml_idx], K.kc_qs[ml_idx], K.vc_q8[ml_idx], K.vc_qs[ml_idx], lane ? lane->map[c] : nullptr);
             }
             // Save h_main[m-1] -> hidden(K, lane)[0..D-1] for next chunk or MTP draft step 0!
             NC_CHECK(hipMemcpyAsync(hidden(K, lane), K.upd + (size_t) (m - 1) * D, (size_t) D * sizeof(float), hipMemcpyDeviceToDevice, K.st));
@@ -2306,11 +2461,11 @@ struct nc_engine {
                         k_nc_rmsnorm<<<k_last, 256, 0, K.st>>>(K.cur, ml.attn_norm, K.cur, D, hp.rms_eps, k_last);
                         gemm(c, K.cur, ml.wk, K.k_buf, k_last, 1.0f, false);
                         gemm(c, K.cur, ml.wv, K.v_buf, k_last, 1.0f, true);
-                        if (ml.idx_k.v && K.ikc[ml_idx]) {
+                        if (ml.idx_k.v) {
                             gemm(c, K.cur, ml.idx_k, K.idx_k, k_last, 1.0f, true);
                             k_nc_layernorm<<<k_last, 256, 0, K.st>>>(K.idx_k, ml.idx_k_norm, ml.idx_k_norm_b, K.idx_k, hp.idx_head_dim, hp.ln_eps, k_last);
                         }
-                        k_nc_kv_store<<<k_last, 256, 0, K.st>>>(K.k_buf, K.v_buf, (ml.idx_k.v && K.ikc[ml_idx]) ? K.idx_k : nullptr, K.kc[ml_idx], K.vc[ml_idx], (ml.idx_k.v && K.ikc[ml_idx]) ? K.ikc[ml_idx] : nullptr, cur_pos, nullptr, hp.head_dim, hp.idx_head_dim, k_last, K.ikc_q8[ml_idx], K.ikc_qs[ml_idx], K.kc_q8[ml_idx], K.kc_qs[ml_idx], K.vc_q8[ml_idx], K.vc_qs[ml_idx], seq ? seq->map[c] : nullptr);
+                        k_nc_kv_store<<<k_last, 256, 0, K.st>>>(K.k_buf, K.v_buf, ml.idx_k.v ? K.idx_k : nullptr, K.kc[ml_idx], K.vc[ml_idx], K.ikc[ml_idx], cur_pos, nullptr, hp.head_dim, hp.idx_head_dim, k_last, K.ikc_q8[ml_idx], K.ikc_qs[ml_idx], K.kc_q8[ml_idx], K.kc_qs[ml_idx], K.vc_q8[ml_idx], K.vc_qs[ml_idx], seq ? seq->map[c] : nullptr);
                     }
                 }
                 NC_CHECK(hipMemcpyAsync(hidden(K, seq), hidden(K, seq) + (size_t) k_last * D, (size_t) D * sizeof(float), hipMemcpyDeviceToDevice, K.st));
@@ -2378,11 +2533,25 @@ struct nc_engine {
         return C[win].argmax_ih[0];
     }
 
-    // Forward pass for m tokens (1 <= m <= M_MAX) starting at position p0; returns greedy argmax of last token if want_logits.
+    // Forward pass for m tokens (1 <= m <= chunk_rows) starting at position p0; returns greedy argmax of last token if want_logits.
     int forward_chunk(const int32_t * toks, int m, int p0, bool want_logits,
                       const float * const * img_embd = nullptr, const int32_t * irow_host = nullptr, bool decode = false,
                       int32_t * predictions = nullptr, bool draft = false, nc_sequence *const *batch = nullptr) {
+        if (m < 1 || m > chunk_rows) throw nc_error{};
         const bool verify = predictions && !batch;
+#if QZ_NC == 3
+        const bool prefill = !decode && !draft && !verify && !batch && m >= 32 && bulk;
+        const bool parallel_conv = prefill && qz_env_int("QZ_NC_PF_CONV", chunk_rows > 512);
+        const bool host_overlap = prefill && overlap && m >= 512;
+        if (m > M_MAX && !host_overlap) throw nc_error{};
+        transfer_bits = prefill ? prefill_bits() : 32;
+        // A relay runs entirely on the transfer streams, so enqueue it as
+        // soon as its input is ready. Only staging needs a deferred CPU wait.
+        const bool defer_ar = host_overlap && !(relay && exchange && transfer_bits == 32);
+#else
+        constexpr bool host_overlap = false;
+        constexpr bool defer_ar = false;
+#endif
         if (batch && (!predictions || draft || m < 2 || m > max_streams)) throw nc_error{};
         if ((verify && (m < 2 || m > NC_MTP_MAX_T)) || (draft && m != 1)) throw nc_error{};
         const int D = hp.n_embd;
@@ -2551,6 +2720,16 @@ struct nc_engine {
                         gemm(c, cur_mb, l.ssm_alpha, K.ssm_g, len, 1.0f, true);
                         gemm(c, cur_mb, l.ssm_beta,  K.ssm_b, len, 1.0f, true);
                         if (c == 0) P.mark(2);
+#if QZ_NC == 3
+                        if (parallel_conv) {
+                            auto *history = K.conv_hist[il] + state_offset(K, lane);
+                            const int blocks = (conv_c + 255) / 256;
+                            k_nc_tp3_conv<false><<<dim3(blocks, len), 256, 0, K.st>>>(
+                                K.q_buf, K.k_buf, K.v_buf, l.ssm_conv1d, history, K.conv_out, h_ssm_loc, len);
+                            k_nc_tp3_conv<true><<<dim3(blocks, 3), 256, 0, K.st>>>(
+                                K.q_buf, K.k_buf, K.v_buf, nullptr, history, nullptr, h_ssm_loc, len);
+                        } else
+#endif
                         for (int j = 0; j < (batch ? len : 1); ++j) {
                             k_nc_gdp_conv1d<<<(conv_c + 255) / 256, 256, 0, K.st>>>(
                                 K.q_buf + j*l.wq.N, K.k_buf + j*l.wk.N, K.v_buf + j*l.wv.N, l.ssm_conv1d,
@@ -2600,6 +2779,7 @@ struct nc_engine {
                     if (c == 0) P.mark(2);
                 } else {
                     const int *pages = lane ? lane->map[c] : nullptr;
+                    const int fp_rows = l.is_mtp ? 0 : fp_kv_rows;
                     const bool need_sparse = (p0_mb + len > hp.idx_top_k);
                     const float idx_scale = 1.0f / std::sqrt((float) (hp.idx_n_head * hp.idx_head_dim));
                     if (len >= 16 && K.rb && l.w_att_qkv && l.n_att_qkv <= 4864) {
@@ -2635,15 +2815,46 @@ struct nc_engine {
                     }
                     k_nc_layernorm<<<len, 256, 0, K.st>>>(K.idx_k, l.idx_k_norm, l.idx_k_norm_b, K.idx_k, hp.idx_head_dim, hp.ln_eps, len);
                     if (c == 0) P.mark(4);
-                    k_nc_kv_store<<<len, 256, 0, K.st>>>(K.k_buf, K.v_buf, K.idx_k, K.kc[il], K.vc[il], K.ikc[il], p0_mb, nullptr, hp.head_dim, hp.idx_head_dim, len, K.ikc_q8[il], K.ikc_qs[il], K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], pages);
+                    k_nc_kv_store<<<len, 256, 0, K.st>>>(K.k_buf, K.v_buf, K.idx_k, K.kc[il], K.vc[il], K.ikc[il], p0_mb, nullptr, hp.head_dim, hp.idx_head_dim, len, K.ikc_q8[il], K.ikc_qs[il], K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], pages, fp_rows);
                     if (need_sparse) {
-                        if (K.rb) {
+#if QZ_NC == 3
+                        // Each batched history reaches this mixer separately. Only
+                        // verification shares a cache across multiple decode rows.
+                        const bool small = decode && len <= NC_MTP_MAX_T;
+                        // All rows must be sparse for a valid histogram cutoff.
+                        // Even a single local head provides 512*256 scratch words.
+                        static_assert(NC_MTP_MAX_T * nc_hist_words <= 512 * 256);
+                        uint32_t *work = small && parallel_topk && p0_mb >= hp.idx_top_k &&
+                            p0_mb + len >= 16384 ? reinterpret_cast<uint32_t *>(K.attn_out) : nullptr;
+#endif
+                        auto select = [&](int begin, int rows, int stride) {
+                            auto *dst = K.dsa_sel + (size_t) begin * hp.idx_top_k;
+#if QZ_NC == 3
+                            if (work) {
+                                const int words = rows * nc_hist_words;
+                                k_nc_dec_zero_u32<<<(words + 255) / 256, 256, 0, K.st>>>(work, words);
+                            }
+                            const bool q8 = draft && draft_index_q8;
+                            if (q8)
+                                nc_index_q8(K.st, rows, p0_mb, stride, pages, K.idx_q, K.idx_w,
+                                            K.ikc_q8[il], K.ikc_qs[il], K.dsa_scores, work);
+                            nc_index_select(K.st, K.dsa_scores, dst, p0_mb + begin, stride,
+                                            hp.idx_top_k, rows, work, q8);
+#else
+                            k_nc_dsa_topk<false><<<rows, 512, 0, K.st>>>(
+                                K.dsa_scores, dst, p0_mb + begin, stride, hp.idx_top_k, rows);
+#endif
+                        };
+                        if (draft && draft_index_q8) {
+                            select(0, len, index_stride());
+                        } else if (K.rb) {
                             const int n_iq = len * hp.idx_n_head * hp.idx_head_dim;
                             k_nc_f32_to_f16<<<((n_iq >> 2) + 255) / 256, 256, 0, K.st>>>(K.idx_q, (__half *) K.a_bf16, n_iq);
                             const __half * iq_f16 = (const __half *) K.a_bf16;
-                            const int B_Q = std::min<size_t>(256, index_scratch() / (3 * index_stride()));
+                            const size_t max_ldc = TP == 3 ? (size_t(p0_mb + len) + 63) & ~size_t(63) : index_stride();
+                            const int B_Q = std::min<size_t>(256, index_scratch() / (3 * max_ldc));
                             float * scores_strip = K.dsa_scores;
-                            __half * dots_f16 = (__half *) (K.dsa_scores + B_Q * index_stride());
+                            __half * dots_f16 = (__half *) (K.dsa_scores + B_Q * max_ldc);
                             const float alpha = 1.0f, beta = 0.0f;
                             for (int r0 = 0; r0 < len; r0 += B_Q) {
                                 const int nb = std::min(B_Q, len - r0);
@@ -2682,8 +2893,7 @@ struct nc_engine {
                                 }
                                 k_nc_dsa_reduce4<<<dim3(((n_vis_b + 3) / 4 + 255) / 256, nb), 256, 0, K.st>>>(
                                     dots_f16, K.idx_w + (size_t) r0 * hp.idx_n_head, scores_strip, p0_mb + r0, n_vis_b, ldc, nb);
-                                k_nc_dsa_topk<TP == 3><<<nb, 512, 0, K.st>>>(
-                                    scores_strip, K.dsa_sel + (size_t) r0 * hp.idx_top_k, p0_mb + r0, ldc, hp.idx_top_k, nb);
+                                select(r0, nb, ldc);
                             }
                         } else {
                             const int limit = index_scratch() / index_stride();
@@ -2693,8 +2903,7 @@ struct nc_engine {
                                 k_nc_dsa_score_pf16<<<dim3((pos + n + 3) / 4, (n + 15) / 16), 256, 0, K.st>>>(
                                     K.idx_q + begin*hp.idx_n_head*hp.idx_head_dim, K.idx_w + begin*hp.idx_n_head,
                                     K.ikc[il], K.dsa_scores, pos, index_stride(), n, pages);
-                                k_nc_dsa_topk<TP == 3><<<n, 512, 0, K.st>>>(
-                                    K.dsa_scores, K.dsa_sel + begin*hp.idx_top_k, pos, index_stride(), hp.idx_top_k, n);
+                                select(begin, n, index_stride());
                             }
                         }
                     }
@@ -2707,7 +2916,7 @@ struct nc_engine {
                         (size_t) len * count * 256 <= (size_t) M_MAX * h_ssm_loc * 704) {
                         k_nc_decode_scores<<<dim3((count + 3) / 4, heads, len), 256, 0, K.st>>>(
                             K.q_buf, K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il],
-                            need_sparse ? K.dsa_sel : nullptr, K.idx_tmp, K.conv_out, p0_mb + 1, hp.idx_top_k, pages);
+                            need_sparse ? K.dsa_sel : nullptr, K.idx_tmp, K.conv_out, p0_mb + 1, hp.idx_top_k, pages, K.kc[il], K.vc[il], fp_rows);
                         k_nc_decode_weighted_sum<<<dim3(heads, len), 256, 0, K.st>>>(
                             K.idx_tmp, K.conv_out, K.attn_out, p0_mb + 1, hp.idx_top_k);
                     } else
@@ -2718,7 +2927,7 @@ struct nc_engine {
                     } else {
                         k_nc_mqa_attn<<<dim3(heads, len), 64, 0, K.st>>>(
                             K.q_buf, K.kc[il], K.vc[il], need_sparse ? K.dsa_sel : nullptr, K.attn_out, p0_mb, nullptr, heads, hp.idx_top_k, len,
-                            K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], pages);
+                            K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], pages, fp_rows);
                     }
                     if (c == 0) P.mark(5);
                     if (len >= 128 && l.wo_qv && (l.wo.K % 128) == 0)
@@ -2827,6 +3036,17 @@ struct nc_engine {
                                              hp.n_expert, len, D, &one, (const float *) l.ffn_gate_inp.v, D,
                                              shortcut_mb, D, &zero, K.router_lg, hp.n_expert) != rocblas_status_success)
                                 throw nc_error{};
+#if QZ_NC == 3
+                        } else if (decode_moe && len >= 2 && len <= 5 && D == 3072 && hp.n_expert == 512 &&
+                                   l.ffn_gate_inp.type == GGML_TYPE_F32 &&
+                                   !((uintptr_t(shortcut_mb) | uintptr_t(l.ffn_gate_inp.v)) & 15)) {
+                            auto *x = reinterpret_cast<const float4 *>(shortcut_mb);
+                            auto *w = static_cast<const float4 *>(l.ffn_gate_inp.v);
+                            if (len == 2) k_nc_tp3_router<2><<<128, 256, 0, K.st>>>(x, w, K.router_lg);
+                            if (len == 3) k_nc_tp3_router<3><<<128, 256, 0, K.st>>>(x, w, K.router_lg);
+                            if (len == 4) k_nc_tp3_router<4><<<128, 256, 0, K.st>>>(x, w, K.router_lg);
+                            if (len == 5) k_nc_tp3_router<5><<<128, 256, 0, K.st>>>(x, w, K.router_lg);
+#endif
                         } else if (len >= 16 && K.rb && l.ffn_gate_inp_f16) {
                             nc_w wf16 = l.ffn_gate_inp;
                             wf16.v = l.ffn_gate_inp_f16;
@@ -2835,9 +3055,17 @@ struct nc_engine {
                         } else {
                             gemm(c, shortcut_mb, l.ffn_gate_inp, K.router_lg, len, 1.0f, false);
                         }
-                        k_nc_router_topk<<<len, 64, 0, K.st>>>(K.router_lg, l.ffn_exp_probs_b, K.exp_ids, K.exp_wts,
-                                                             hp.n_expert, hp.n_expert_used, hp.expert_scale,
-                                                             hp.expert_norm, hp.router_bias_on_logits, len);
+#if QZ_NC == 3
+                        if (decode_moe && len <= max_streams && hp.n_expert == 512 && hp.n_expert_used == 10) {
+                            k_nc_tp3_top10<<<len, 64, 0, K.st>>>(
+                                K.router_lg, l.ffn_exp_probs_b, K.exp_ids, K.exp_wts,
+                                hp.expert_scale, hp.expert_norm, hp.router_bias_on_logits);
+                        } else
+#endif
+                        {
+                            k_nc_router_topk<<<len, 64, 0, K.st>>>(K.router_lg, l.ffn_exp_probs_b, K.exp_ids, K.exp_wts,
+                                hp.n_expert, hp.n_expert_used, hp.expert_scale, hp.expert_norm, hp.router_bias_on_logits, len);
+                        }
                         if (c == 0) P.mark(7);
                         gemm(c, shortcut_mb, l.ffn_latent_down, K.latent, len, 1.0f, !full);
                         const int nblk_lat = hp.moe_latent / 32;
@@ -2886,19 +3114,26 @@ struct nc_engine {
                             K.aq, K.as, (const uint8_t *) l.ffn_up_exps.v, (const uint8_t *) l.ffn_up_exps.s,
                             K.exp_ids, K.aq + lat_q_off, K.as + lat_s_off, hp.moe_latent, fl, hp.n_expert_used, len);
                         if (c == 0) P.mark(9);
-                        k_nc_moe_down_mxfp4<<<dim3((hp.moe_latent + 7) / 8, len), 256, 0, K.st>>>(
-                            K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
-                            K.exp_ids, K.exp_wts, K.routed, fl, hp.moe_latent, hp.n_expert_used, len);
-                    }
-                    if (c == 0) P.mark(10);
-                    if constexpr (TP == 4) {
-                        if (qz_link == QZ_LINK_P2P && len >= 16) {
-                            NC_CHECK(hipEventRecord(K.ev_r_ready, K.st));
+#if QZ_NC == 3
+                        if (decode_moe && len <= max_streams && hp.moe_latent == 768 &&
+                            hp.n_expert_used == 10 && (fl == 1344 || fl == 1408)) {
+                            k_nc_tp3_expert_down<<<dim3(192, len), 256, 0, K.st>>>(
+                                K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v,
+                                (const uint8_t *) l.ffn_down_exps.s, K.exp_ids, K.exp_wts, K.routed, fl);
+                        } else
+#endif
+                        {
+                            k_nc_moe_down_mxfp4<<<dim3((hp.moe_latent + 7) / 8, len), 256, 0, K.st>>>(
+                                K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
+                                K.exp_ids, K.exp_wts, K.routed, fl, hp.moe_latent, hp.n_expert_used, len);
                         }
                     }
+                    if (c == 0) P.mark(10);
+                    if (host_overlap || (TP == 4 && qz_link == QZ_LINK_P2P && len >= 16))
+                        NC_CHECK(hipEventRecord(K.ev_r_ready, K.st));
                 }
                 const bool ovl_ar_r = (TP == 4 && qz_link == QZ_LINK_P2P && len >= 16);
-                if (ovl_ar_r) {
+                auto launch_latent = [&]() {
                     for (int c = 0; c < TP; ++c) {
                         on(c);
                         NC_CHECK(hipStreamWaitEvent(C[c].st_ar, C[c].ev_r_ready, 0));
@@ -2908,7 +3143,8 @@ struct nc_engine {
                         on(c);
                         NC_CHECK(hipEventRecord(C[c].ev_r_done, C[c].st_ar));
                     }
-                }
+                };
+                if (ovl_ar_r || (host_overlap && !defer_ar)) launch_latent();
                 for (int c = 0; c < TP; ++c) {
                     on(c);
                     auto & K = C[c];
@@ -2951,7 +3187,8 @@ struct nc_engine {
                     }
                     if (c == 0) P.mark(11);
                 }
-                if (ovl_ar_r) {
+                if (defer_ar) launch_latent();
+                if (ovl_ar_r || host_overlap) {
                     for (int c = 0; c < TP; ++c) {
                         on(c);
                         NC_CHECK(hipStreamWaitEvent(C[c].st, C[c].ev_r_done, 0));
@@ -3013,7 +3250,7 @@ struct nc_engine {
             P.mark(1);
         };
 
-        const bool use_pingpong = (TP == 4 && qz_link == QZ_LINK_P2P && m >= 1536);
+        const bool use_pingpong = host_overlap || (TP == 4 && qz_link == QZ_LINK_P2P && m >= 1536);
         if (draft) {
             // The MTP block shares attention and MoE sharding with the trunk,
             // but uses a single residual stream and no hyper-connections.
@@ -3029,16 +3266,18 @@ struct nc_engine {
             run_ffn_mb(il, 0, 1);
             reduce_rows(upd_ptrs, peer_ptrs, D, true);
         } else if (use_pingpong) {
-            const int m0 = (m / 2) & ~15;
+            // Round the first half up on TP3 so even a 2,047-row tail
+            // fits in two 1,024-row workspaces.
+            const int m0 = host_overlap ? ((m / 2 + 15) & ~15) : (m / 2) & ~15;
             const int mb_off[2] = {0, m0};
             const int mb_len[2] = {m0, m - m0};
-            auto enqueue_ar_mb = [&](int b) {
+            auto launch_ar_mb = [&](int b) {
                 float * up[TP], * pp[TP];
                 for (int c = 0; c < TP; ++c) {
                     on(c);
                     up[c] = C[c].upd      + (size_t) mb_off[b] * D;
-                    pp[c] = C[c].peer_buf + (size_t) mb_off[b] * D;
-                    NC_CHECK(hipEventRecord(C[c].ev_mb_ready[b], C[c].st));
+                    // TP3 orders both reductions on the same transfer stream.
+                    pp[c] = C[c].peer_buf + (host_overlap ? 0 : (size_t) mb_off[b] * D);
                     NC_CHECK(hipStreamWaitEvent(C[c].st_ar, C[c].ev_mb_ready[b], 0));
                 }
                 all_reduce(up, pp, mb_len[b] * D, nullptr, true);
@@ -3047,7 +3286,17 @@ struct nc_engine {
                     NC_CHECK(hipEventRecord(C[c].ev_mb_done[b], C[c].st_ar));
                 }
             };
+            auto enqueue_ar_mb = [&](int b) {
+                for (int c = 0; c < TP; ++c) {
+                    on(c);
+                    NC_CHECK(hipEventRecord(C[c].ev_mb_ready[b], C[c].st));
+                }
+                if (!defer_ar) launch_ar_mb(b);
+            };
             auto wait_ar_mb = [&](int b, int prof_idx) {
+                // Host transfers wait on the CPU. Queue the other microbatch's
+                // independent compute before entering that wait.
+                if (defer_ar) launch_ar_mb(b);
                 for (int c = 0; c < TP; ++c) {
                     on(c);
                     NC_CHECK(hipStreamWaitEvent(C[c].st, C[c].ev_mb_done[b], 0));
@@ -3116,6 +3365,9 @@ struct nc_engine {
         } else if (!draft && !verify && has_mtp()) prefill_mtp_kv(toks, m, p0, has_img ? img_embd : nullptr, has_img);
         if (!want_logits) {
             for (int c = 0; c < TP; ++c) { on(c); NC_CHECK(hipStreamSynchronize(C[c].st)); }
+#if QZ_NC == 3
+            check_exchange();
+#endif
             P.dump(m);
             return 0;
         }
@@ -3185,13 +3437,7 @@ struct nc_engine {
             }
         }
 #if QZ_NC == 3
-        if (exchange_host && exchange_host->failed) {
-            fprintf(stderr, "nemochonk: host reduction timed out, disabling fast exchange\n");
-            exchange_host = nullptr;
-            (void) qz_xfree(exchange);
-            exchange = nullptr;
-            throw nc_error{};
-        }
+        check_exchange();
 #endif
         return first;
     }

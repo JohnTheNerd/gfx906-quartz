@@ -89,7 +89,7 @@ struct nc_sessions {
             while (common < n && a.keys[common] == source.keys[common]) ++common;
             if (common <= source.pos) continue;
             const int fork = common == leader->r->n_prompt ? common :
-                source.pos + (common-source.pos)/e.M_MAX*e.M_MAX;
+                source.pos + (common-source.pos)/nc_page_size*nc_page_size;
             if (fork > source.pos && fork > s.fork_at) {
                 s.follow = leader->r->id;
                 s.fork_at = fork;
@@ -99,12 +99,25 @@ struct nc_sessions {
     template<class C> void prefill(C &ctx, stream &s) {
         auto &r = *s.r;
         auto &a = s.state;
-        const int m = std::min(e.M_MAX, r.n_prompt-a.pos);
+        int m = std::min(e.chunk_rows, r.n_prompt-a.pos);
+        // A larger chunk must still stop at an agreed cold fork. Keep
+        // one-page turns for responsive scheduling alongside active decode.
+        for (const auto &f : live) {
+            if (!f || f.get() == &s) continue;
+            if (f->ready) m = std::min(m, nc_page_size);
+            if (f->follow == r.id && f->fork_at > a.pos) m = std::min(m, f->fork_at - a.pos);
+        }
+        // Keep the first page for short prompt replays. Long solo prompts
+        // can use the full chunk before their first optional snapshot.
+        const int first = r.n_prompt < 2*nc_page_size ? nc_page_size : e.chunk_rows;
+        for (int boundary : {first, 8192, 65536})
+            if (a.pos < boundary) m = std::min(m, boundary-a.pos);
         if (m > 0) {
             const bool last = a.pos+m == r.n_prompt;
             // Keep a small number of branch points in addition to the
             // exact prompt and decode checkpoints. Each snapshot costs 30 MiB.
-            bool mark = last || a.pos+m == 512 || a.pos+m == 8192 || a.pos+m == 65536;
+            bool mark = last || a.pos+m == nc_page_size || a.pos+m == first ||
+                        a.pos+m == 8192 || a.pos+m == 65536;
             for (const auto &f : live)
                 if (f && f->follow == r.id && f->fork_at == a.pos+m) mark = true;
             e.seq = &a;
@@ -119,8 +132,7 @@ struct nc_sessions {
             if (mark) {
                 store.save(a);
                 for (auto &f : live) if (f && f->follow == r.id && f->fork_at == a.pos) {
-                    store.fork_prefix(a, f->state);
-                    f->r->st.n_cached = a.pos;
+                    if (store.fork_prefix(a, f->state)) f->r->st.n_cached = a.pos;
                     f->follow = 0;
                 }
             }
@@ -162,10 +174,15 @@ struct nc_sessions {
                 int32_t draft[4] = {s.anchor}, pred[4];
                 for (int d = 0; d < k; ++d) draft[d+1] = e.run_mtp_draft(draft[d], a.pos-1+d);
                 e.run_verify(draft, k+1, a.pos, pred);
+                // Collect once, but only draw for accepted positions. sample_row
+                // adds the row index to the first position for keyed sampling.
+                if (e.batch_sample) s.sampling.collect(e, 0, k+1, a.pos+1);
                 int take = 0;
                 do {
                     a.next = pred[take];
-                    pred[take] = s.sampling.pick(e, take, a.pos+take+1, a.next);
+                    if (s.sampling.sampler)
+                        pred[take] = e.batch_sample ? s.sampling.sampler->sample_row(take)
+                                                    : s.sampling.pick(e, take, a.pos+take+1, a.next);
                     ++take;
                 } while (take <= k && pred[take-1] == draft[take] &&
                          std::find(r.stop.begin(), r.stop.end(), pred[take-1]) == r.stop.end());

@@ -2520,17 +2520,22 @@ __global__ void k_nc_kv_store(const float * __restrict__ K,
                               float * __restrict__ kc_qs = nullptr,
                               int8_t * __restrict__ vc_q8 = nullptr,
                               float * __restrict__ vc_qs = nullptr,
-                              const int *pages = nullptr) {
+                              const int *pages = nullptr, int fp_rows = 0) {
     __shared__ float s_amk[4], s_amv[4], s_ami[2];
     const int row = blockIdx.x;
     if (row >= m) return;
     const int p = nc_physical(pages, (p0_d ? *p0_d : p0) + row);
     const int tid = threadIdx.x;
-    if (kc_q8 && kc_qs && vc_q8 && vc_qs && HD == 256 && blockDim.x == 256) {
+    // The first fp_rows physical slots hold only FP16 K/V. The remaining
+    // slots start at offset zero in the Q8 arrays. Index keys use all slots.
+    if (p < fp_rows) {
+        kc[(size_t) p * HD + tid] = __float2half_rn(K[(size_t) row * HD + tid]);
+        vc[(size_t) p * HD + tid] = __float2half_rn(V[(size_t) row * HD + tid]);
+    } else if (kc_q8 && kc_qs && vc_q8 && vc_qs && HD == 256 && blockDim.x == 256) {
         const float kv = K[(size_t) row * 256 + tid];
         const float vv = V[(size_t) row * 256 + tid];
-        if (kc) kc[(size_t) p * 256 + tid] = __float2half_rn(kv);
-        if (vc) vc[(size_t) p * 256 + tid] = __float2half_rn(vv);
+        if (!fp_rows && kc) kc[(size_t) p * 256 + tid] = __float2half_rn(kv);
+        if (!fp_rows && vc) vc[(size_t) p * 256 + tid] = __float2half_rn(vv);
         float amk = fabsf(kv), amv = fabsf(vv);
         #pragma unroll
         for (int off = 1; off < 64; off <<= 1) {
@@ -2545,22 +2550,22 @@ __global__ void k_nc_kv_store(const float * __restrict__ K,
         const float idv = gmv > 0.0f ? (127.0f / gmv) : 0.0f;
         int ik = __float2int_rn(kv * idk); ik = ik < -127 ? -127 : (ik > 127 ? 127 : ik);
         int iv = __float2int_rn(vv * idv); iv = iv < -127 ? -127 : (iv > 127 ? 127 : iv);
-        kc_q8[(size_t) p * 256 + tid] = (int8_t) ik;
-        vc_q8[(size_t) p * 256 + tid] = (int8_t) iv;
-        if (tid == 0) { kc_qs[p] = gmk / 127.0f; vc_qs[p] = gmv / 127.0f; }
+        kc_q8[(size_t) (p-fp_rows) * 256 + tid] = (int8_t) ik;
+        vc_q8[(size_t) (p-fp_rows) * 256 + tid] = (int8_t) iv;
+        if (tid == 0) { kc_qs[p-fp_rows] = gmk / 127.0f; vc_qs[p-fp_rows] = gmv / 127.0f; }
     } else {
         for (int d = tid; d < HD; d += blockDim.x) {
             kc[(size_t) p * HD + d] = __float2half_rn(K[(size_t) row * HD + d]);
             vc[(size_t) p * HD + d] = __float2half_rn(V[(size_t) row * HD + d]);
         }
     }
-    if (IK && ikc) {
+    if (IK) {
         if (ikc_q8 && ikc_qs && idx_d == 128 && blockDim.x >= 128) {
             const int d = tid;
             float v = 0.0f;
             if (d < 128) {
                 v = IK[(size_t) row * 128 + d];
-                ikc[(size_t) p * 128 + d] = __float2half_rn(v);
+                if (ikc) ikc[(size_t) p * 128 + d] = __float2half_rn(v);
                 float am = fabsf(v);
                 am = fmaxf(am, __shfl_xor(am, 1, 64));
                 am = fmaxf(am, __shfl_xor(am, 2, 64));
@@ -2579,7 +2584,7 @@ __global__ void k_nc_kv_store(const float * __restrict__ K,
                 ikc_q8[(size_t) p * 128 + d] = (int8_t) (iv < -127 ? -127 : (iv > 127 ? 127 : iv));
                 if (d == 0) ikc_qs[p] = sc;
             }
-        } else {
+        } else if (ikc) {
             for (int d = tid; d < idx_d; d += blockDim.x)
                 ikc[(size_t) p * idx_d + d] = __float2half_rn(IK[(size_t) row * idx_d + d]);
         }
@@ -2919,7 +2924,7 @@ __global__ void __launch_bounds__(64) k_nc_mqa_attn(
         const float * __restrict__ kc_qs = nullptr,
         const int8_t * __restrict__ vc_q8 = nullptr,
         const float * __restrict__ vc_qs = nullptr,
-        const int *pages = nullptr) {
+        const int *pages = nullptr, int fp_rows = 0) {
     const int row = blockIdx.y;
     const int h = blockIdx.x;
     const int lane = threadIdx.x; // 0..63 -> handles 4 dims: lane, lane+64, lane+128, lane+192
@@ -2944,7 +2949,7 @@ __global__ void __launch_bounds__(64) k_nc_mqa_attn(
     for (int i = 0; i < n_it; ++i) {
         const int p = nc_physical(pages, sparse ? srow[i] : i);
         float dot, v0, v1, v2, v3;
-        if (kc) {
+        if (kc && (!fp_rows || p < fp_rows)) {
             const __half * kp = kc + (size_t) p * 256;
             const __half * vp = vc + (size_t) p * 256;
             dot = q0 * __half2float(kp[lane +   0]) + q1 * __half2float(kp[lane +  64])
@@ -2952,9 +2957,9 @@ __global__ void __launch_bounds__(64) k_nc_mqa_attn(
             v0 = __half2float(vp[lane +   0]); v1 = __half2float(vp[lane +  64]);
             v2 = __half2float(vp[lane + 128]); v3 = __half2float(vp[lane + 192]);
         } else {
-            const int8_t * kp = kc_q8 + (size_t) p * 256;
-            const int8_t * vp = vc_q8 + (size_t) p * 256;
-            const float ks = kc_qs[p], vs = vc_qs[p];
+            const int8_t * kp = kc_q8 + (size_t) (p-fp_rows) * 256;
+            const int8_t * vp = vc_q8 + (size_t) (p-fp_rows) * 256;
+            const float ks = kc_qs[p-fp_rows], vs = vc_qs[p-fp_rows];
             dot = (q0 * (float) kp[lane +   0] + q1 * (float) kp[lane +  64]
                  + q2 * (float) kp[lane + 128] + q3 * (float) kp[lane + 192]) * ks;
             v0 = (float) vp[lane +   0] * vs; v1 = (float) vp[lane +  64] * vs;

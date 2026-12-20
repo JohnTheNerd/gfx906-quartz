@@ -78,6 +78,12 @@ space wait in the queue. The [session guide](docs/nemochonk-sessions.md)
 covers prefix reuse, host memory, admission and timing. Check `live.running`,
 `queued` and `ctx.sessions` on `/stats`.
 
+To keep up to 512K target KV positions in FP16, set
+`QZ_NC_FP16_KV=524288` before launching the TP3 preset. The default is all Q8.
+The [FP16 pool](docs/nemochonk-sessions.md#mixed-precision-kv) is shared across
+sessions. The target scores its sparse index in FP16. Only MTP drafts use Q8
+index scoring. Set `QZ_NC_MTP_Q8_INDEX=0` to use FP16 for drafts too.
+
 TP3 keeps the MoE router in FP32 by default. With MTP loaded, this skips 297 MiB
 of FP16 buffers per card. Use `QZ_NC_ROUTER_F32=0` to restore fused FP16 prefill.
 See the [routing benchmark](docs/nemochonk-fidelity.md) for the speed and precision tradeoffs.

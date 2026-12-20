@@ -643,11 +643,11 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_score(
         float * __restrict__ scores,        // [T][stride]
         uint32_t * __restrict__ g_buf,      // [T][8196] (hist1 at +0)
         const int32_t * __restrict__ p0_d,
-        int stride) {
+        int stride, const int *pages = nullptr, int start = 0) {
     __shared__ int4  s_qv[T][4][8]; // <= 2 KB LDS -> 0 VGPR spills!
     __shared__ float s_qsc[T][4];
     __shared__ float s_wt[T][4];
-    const int p0 = *p0_d;
+    const int p0 = p0_d ? *p0_d : start;
     const int max_pos = p0 + T - 1;
     const int tid = threadIdx.x, lane = tid & 63, sub = lane & 7;
     // First T*4*8 threads (<= 128 threads) quantize iq[T][4][128] once into LDS
@@ -672,8 +672,11 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_score(
     const int n_keys = (int) gridDim.x * 32;
     const int k_id = (int) blockIdx.x * 32 + (tid >> 3);
     for (int p = k_id; p <= max_pos; p += n_keys) {
-        const int4 kv = ((const int4 *) (ikc_q8 + (size_t) p * 128))[sub];
-        const float ksc = ikc_qs[p];
+        // TP3 sessions map logical positions to physical cache pages. Scores
+        // and causal bounds always stay in logical position order.
+        const int physical = nc_physical(pages, p);
+        const int4 kv = ((const int4 *) (ikc_q8 + (size_t) physical * 128))[sub];
+        const float ksc = ikc_qs[physical];
         #pragma unroll
         for (int t = 0; t < T; ++t) {
             if (p <= p0 + t) {
@@ -691,6 +694,7 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_score(
                               + fmaxf((float) d2 * (s_qsc[t][2] * ksc), 0.0f) * s_wt[t][2]
                               + fmaxf((float) d3 * (s_qsc[t][3] * ksc), 0.0f) * s_wt[t][3];
                     scores[(size_t) t * stride + p] = tot;
+                    if (!g_buf) continue;
                     uint32_t u = __float_as_uint(tot);
                     uint32_t b = ((u & 0x80000000u) ? ~u : (u ^ 0x80000000u)) >> 20;
                     const unsigned long long zmask = __ballot(b == 0x800u);

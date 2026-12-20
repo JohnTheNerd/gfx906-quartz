@@ -50,6 +50,20 @@ host reduction paths, dense and sparse attention, and recurrent snapshots for ea
 possible accepted prefix of a two- to four-row verification batch. No weights are needed.
 Set `QZ_TEST_REPEATS=20` on the test binary for a longer transfer stress test.
 
+To investigate unexpected numerical differences, run the independent
+[FP16 round-trip check](tp3_fp16_roundtrip.cpp) on idle GPUs. It reports PCI
+bus IDs because HIP and management tools may number the cards differently.
+The second run shifts source and destination offsets and compares FP16
+conversion, a host copy, and 32-bit and 64-bit GPU copies. It prints
+allocation-relative offsets and returns 1 on data differences. A single
+clean run cannot rule out intermittent errors.
+
+```bash
+hipcc -O2 --offload-arch=gfx906 tests/tp3_fp16_roundtrip.cpp -o build/test-fp16
+build/test-fp16
+build/test-fp16 --shift
+```
+
 With the local TP3 server idle on port 8090, run
 `python3 tests/python/bench_nemochonk_tp3.py` to time four synthetic requests.
 Set `QZ_TEST_URL` if the server uses a different address. This changes the prefix cache.
@@ -88,5 +102,98 @@ python3 tests/python/check_nemochonk_packed.py ~/models/NemoChonk-Nano-95B-A7B-P
 
 [bench_tp3_index.cpp](bench_tp3_index.cpp) times the three GPU steps in the sparse
 indexer with synthetic keys, using one idle GPU and no model. It checks bounds
-and uniqueness of the selected positions. The 800k case times an isolated layer,
-not a full 800k-token request.
+and uniqueness of the selected positions. Timings cover a single layer.
+
+### TP3 mixed KV and sparse decode
+
+Run the following checks with the server stopped and all three cards free.
+The index benchmark checks the 24-bit cutoff and ordered ties against a CPU
+reference, validates paged Q8 scores, and compares both selectors through
+1,048,576 keys. Multirow Q8 scores are a kernel test only. Production TP3
+uses Q8 scoring solely for the one-row draft.
+
+```bash
+hipcc -O2 -std=c++17 --offload-arch=gfx906 -fno-strict-aliasing -Iquartz \
+    -Ithird_party -DQZ_NC=3 tests/bench_tp3_index.cpp -lrocblas -o build/test-index
+for gpu in 0 1 2; do HIP_VISIBLE_DEVICES=$gpu build/test-index || break; done
+
+make -s -j1 tp3
+model="$HOME/models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"
+vision="$HOME/models/mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"
+QZ_NC_FP16_KV=8192 .venv/bin/python tests/python/check_tp3_index.py "$model" --vision "$vision"
+QZ_NC_FP16_KV=524288 QZ_NC_SAMPLING=1 .venv/bin/python tests/python/check_tp3_index.py "$model" --vision "$vision" --prefill
+QZ_NC_PREFILL=2048 QZ_NC_OVERLAP=1 QZ_NC_FP16_KV=524288 QZ_NC_SAMPLING=1 \
+    .venv/bin/python tests/python/check_tp3_index.py "$model" --vision "$vision" --transfer-sweep
+```
+
+The retrieval test places two identifiers on opposite sides of the 8,192-row
+boundary. It compares greedy generation with MTP off, adaptive MTP and all
+three fixed draft depths, using the same prompt checkpoint for each replay.
+It checks token IDs through the first stop token. The timing run continues
+to 128 tokens and reports the first zero-based mismatch even after the stop.
+The separate `--prefill` run warms up with 512 tokens, then measures three
+uncached synthetic prompts each at 1,847 and 4,866 tokens.
+The transfer sweep rotates FP32, FP16 and Q8 transfers in one process
+and reports medians for both lengths. Every timed prompt must have zero
+cached tokens.
+For the [session checks](../docs/nemochonk-sessions.md#offline-verification),
+use `QZ_NC_FP16_KV=8192` at 16K capacity to exercise spills across both
+tiers, and `QZ_NC_FP16_KV=524288` at 1M capacity to check the production fit.
+
+### TP3 relay comparison
+
+Use three idle physical GPUs. Logical rank 2 should have its own upstream
+link. After checking direct reads and writes both ways on logical ranks 0
+and 1, you can add `hybrid` to the loop and `--hybrid` to the Python
+command. Keep `QZ_LINK=host` even for the hybrid run.
+The following build includes both gfx906 SRAM ECC variants.
+
+```bash
+arch='--offload-arch=gfx906:sramecc- --offload-arch=gfx906:sramecc+'
+make -j3 tp3 ARCH="$arch"
+hipcc -O2 -std=c++17 $arch -fno-strict-aliasing -DQZ_NC=3 -Iquartz \
+    -Ithird_party tests/nemochonk_tp3.cpp -lrocblas -o build/test_tp3
+for mode in 0 host; do
+    QZ_TP=3 QZ_LINK=host QZ_NC_RELAY=$mode QZ_TEST_REPEATS=2 \
+        timeout 120 build/test_tp3 || break
+done
+QZ_NC_FP16_KV=524288 QZ_NC_PREFILL=2048 QZ_NC_OVERLAP=1 QZ_LOAD_THREADS=4 \
+    .venv/bin/python tests/python/bench_tp3_relay.py "$model" --vision "$vision"
+```
+
+The test checks partial stripes, repeated reductions, exact FP32 addition
+order, and both transfer and compute streams. The benchmark loads the
+model afresh per mode, disables prompt checkpoints, verifies retrieval
+and compares every generated ID, including forced tokens after EOS. It
+reports median prefill over three 4,866-token inputs and aggregate decode
+over three 160-token generations. The first token counts toward prefill.
+Add `--host-chunk 2560` to compare the host relay at 2,560 tokens with
+the 2,048-token baseline. Changing chunk boundaries can change model
+outputs. The benchmark reports any token mismatch.
+
+For decode only, add `--decode` to the Python command above. Both runs use
+the host relay. The second enables `QZ_NC_DECODE_MOE` and `QZ_NC_BATCH_SAMPLE`.
+Each run compares three 160-token greedy generations with three seeded
+generations on the same prompts (temperature 0.7, top-k 20, top-p 0.95).
+The test checks generated IDs between builds for each prompt and sampling
+mode separately. The two sampling modes should produce different results.
+
+To compare every valid target logit with and without the host relay,
+use three idle GPUs, the mixed-ECC `arch` variable and TP3 build above.
+Run from the repository root so the audit can tokenize local prose and
+source code. The test loads the model once, resets state between runs,
+and checks FP32 bit patterns and finiteness at 70 rows per input. It
+includes a single decode step and four verification rows per input.
+Append `--decode` to the executable invocation to hold the host relay fixed
+and compare the original and optimized MoE kernels. This variant also checks
+two- and three-row verification, for a total of 75 rows per input.
+
+```bash
+hipcc -O2 -std=c++17 $arch -fno-strict-aliasing -DQZ_NC=3 -Iquartz -Ithird_party \
+    -c tests/tp3_relay_logits.cpp -o build/relay-logits.o
+hipcc $arch build/relay-logits.o build/tp3/obj/quartz/{loader,tokapi,core/link}.o \
+    build/tp3/obj/third_party/llama-unicode/*.o -lrocblas -o build/relay-logits
+QZ_TP=3 QZ_LINK=host QZ_NC_RELAY=host QZ_NC_PREFILL=2048 QZ_NC_OVERLAP=1 \
+    QZ_NC_FP16_KV=524288 QZ_NC_TRANSFER_BITS=32 QZ_LOAD_THREADS=4 \
+    build/relay-logits "$model"
+```

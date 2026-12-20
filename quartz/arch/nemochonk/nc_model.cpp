@@ -291,9 +291,9 @@ struct nc_ctx final : qz_ctx {
 
             int next_tok = 0;
             const float * const * img_ptrs = n_images > 0 ? img_dev : nullptr;
-            for (int p0 = p_start; p0 < n_prompt; p0 += nc::nc_engine::M_MAX) {
+            for (int p0 = p_start; p0 < n_prompt; p0 += engine.chunk_rows) {
                 if (aborted.load()) { prefix.drop(); return finish(2); }
-                const int m = std::min(nc::nc_engine::M_MAX, n_prompt - p0);
+                const int m = std::min(engine.chunk_rows, n_prompt - p0);
                 const bool last = (p0 + m == n_prompt);
                 next_tok = engine.forward_chunk(prompt + p0, m, p0, last, img_ptrs,
                                                 n_images > 0 ? (irow.data() + p0) : nullptr);

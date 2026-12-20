@@ -13,6 +13,7 @@ class nc_pages {
     static constexpr size_t MiB = 1048576;
     struct page {
         int id = -1, active = 0;
+        bool fp = false; // survives a spill
         uint64_t counted = 0;
         std::vector<unsigned char> host;
     };
@@ -27,8 +28,8 @@ class nc_pages {
     std::list<checkpoint> cache; // most recent first
     std::vector<std::weak_ptr<page>> physical;
     int *tables[3] = {};
-    size_t state_bytes = 0, page_bytes = 0, budget = 0;
-    int cursor = 0;
+    size_t state_bytes = 0, page_bytes[2] = {}, budget = 0;
+    int cursor[2] = {};
     uint64_t epoch = 0;
     static size_t available() {
         FILE *f = fopen("/proc/meminfo", "r");
@@ -57,29 +58,41 @@ class nc_pages {
     bool space(size_t bytes) {
         return available() >= 1536*MiB + bytes && host_usage() + bytes <= budget;
     }
-    template<class F> void arrays(int c, F copy) {
+    int fp_pages() const { return e.fp_kv_rows / P; }
+    int slots(bool fp) const { return fp ? fp_pages() : int(physical.size()) - fp_pages(); }
+    template<class F> void arrays(int c, bool fp, F copy) {
         auto &k = e.C[c];
         for (int i = 0; i < e.hp.n_layer_all; ++i) {
-            if (!k.kc_q8[i]) continue;
-            copy(k.ikc[i], 2*e.hp.idx_head_dim);
-            copy(k.ikc_q8[i], e.hp.idx_head_dim);
-            copy(k.ikc_qs[i], 4);
-            copy(k.kc_q8[i], e.hp.head_dim);
-            copy(k.kc_qs[i], 4);
-            copy(k.vc_q8[i], e.hp.head_dim);
-            copy(k.vc_qs[i], 4);
+            if (!k.kc_q8[i] && !k.kc[i]) continue;
+            if (k.ikc[i]) copy(k.ikc[i], 2*e.hp.idx_head_dim, 0);
+            if (k.ikc_q8[i]) {
+                copy(k.ikc_q8[i], e.hp.idx_head_dim, 0);
+                copy(k.ikc_qs[i], 4, 0);
+            }
+            // Index keys and the MTP block use absolute physical offsets.
+            // Only target KV is split into two disjoint allocations.
+            if (fp && i < e.hp.n_layer) {
+                copy(k.kc[i], 2*e.hp.head_dim, 0);
+                copy(k.vc[i], 2*e.hp.head_dim, 0);
+            } else {
+                const int base = i < e.hp.n_layer ? fp_pages() : 0;
+                copy(k.kc_q8[i], e.hp.head_dim, base);
+                copy(k.kc_qs[i], 4, base);
+                copy(k.vc_q8[i], e.hp.head_dim, base);
+                copy(k.vc_qs[i], 4, base);
+            }
         }
     }
-    // Copy every card's actual bytes, including both index representations.
-    // Do not assume that the duplicated projections rounded identically.
     void transfer(int from, int to, unsigned char *host) {
+        const bool fp = (from < 0 ? to : from) < fp_pages();
+        if (to >= 0 && (to < fp_pages()) != fp) throw nc_error{};
         for (int c = 0; c < 3; ++c) {
             e.on(c);
-            arrays(c, [&](void *base, int width) {
+            arrays(c, fp, [&](void *base, int width, int first) {
                 size_t n = size_t(P) * width;
                 auto *v = static_cast<unsigned char *>(base);
-                auto *src = from < 0 ? host : v + n*from;
-                auto *dst = to < 0 ? host : v + n*to;
+                auto *src = from < 0 ? host : v + n*(from-first);
+                auto *dst = to < 0 ? host : v + n*(to-first);
                 NC_CHECK(hipMemcpyAsync(dst, src, n, from < 0 ? hipMemcpyHostToDevice :
                                        to < 0 ? hipMemcpyDeviceToHost : hipMemcpyDeviceToDevice, e.C[c].st));
                 if (host) host += n;
@@ -87,23 +100,26 @@ class nc_pages {
             NC_CHECK(hipStreamSynchronize(e.C[c].st));
         }
     }
-    int free_page() {
-        const int count = physical.size();
-        for (int j = 0; j < count; ++j) {
-            int i = (cursor+j)%count;
-            if (physical[i].expired()) {
-                cursor = (i+1)%count;
-                return i;
+    int free_page(bool fp) {
+        const int count = slots(fp), first = fp ? 0 : fp_pages();
+        for (;;) {
+            bool evictable = false;
+            for (int j = 0; j < count; ++j) {
+                const int offset = (cursor[fp]+j)%count;
+                const int i = first + offset;
+                if (auto p = physical[i].lock()) {
+                    evictable |= !p->active;
+                } else {
+                    cursor[fp] = (offset+1)%count;
+                    return i;
+                }
             }
-        }
-        // A checkpoint that only references active or already spilled pages
-        // cannot free a GPU slot. Keep it for reuse while RAM permits.
-        while (!cache.empty()) {
-            if (space(page_bytes)) {
+            if (!evictable || cache.empty()) return -1;
+            if (space(page_bytes[fp])) {
                 for (auto it = cache.rbegin(); it != cache.rend(); ++it) {
                     for (const auto &p : it->blocks) {
-                        if (p->active || p->id < 0) continue;
-                        p->host.resize(page_bytes);
+                        if (p->fp != fp || p->active || p->id < 0) continue;
+                        p->host.resize(page_bytes[fp]);
                         int i = p->id;
                         transfer(i, -1, p->host.data());
                         ++spills;
@@ -114,15 +130,15 @@ class nc_pages {
                 }
                 throw nc_error{};
             }
-            // A spill would exceed the host budget. Evict in LRU order.
             cache.pop_back();
-            for (int i = 0; i < count; ++i) if (physical[i].expired()) return i;
         }
-        throw nc_error{};
     }
-    ref allocate() {
+    ref allocate(bool fp, bool fallback) {
         auto p = std::make_shared<page>();
-        p->id = free_page();
+        p->id = free_page(fp);
+        if (p->id < 0 && fallback) p->id = free_page(!fp);
+        if (p->id < 0) throw nc_error{};
+        p->fp = p->id < fp_pages();
         physical[p->id] = p;
         p->active = 1;
         return p;
@@ -169,7 +185,8 @@ public:
             e.on(c);
             NC_CHECK(qz_dmalloc(&tables[c], physical.size()*e.max_streams*sizeof(int), "nc pages"));
             state_bytes += e.C[c].recr_slab_bytes + (e.load_mtp ? e.hp.n_embd*4 : 0);
-            arrays(c, [&](void *, int width) { page_bytes += P*width; });
+            for (bool fp : {false, true})
+                if (slots(fp)) arrays(c, fp, [&](void *, int width, int) { page_bytes[fp] += P*width; });
         }
     }
     void publish() {
@@ -193,7 +210,8 @@ public:
         const int want = pages(n);
         if (want > int(physical.size())) throw nc_error{};
         if (want <= int(s.blocks.size()) && !s.spans.empty()) return;
-        while (int(s.blocks.size()) < want) s.blocks.push_back(allocate());
+        while (int(s.blocks.size()) < want)
+            s.blocks.push_back(allocate(int(s.blocks.size()) < fp_pages(), true));
         s.spans.clear();
         std::vector<int> ids;
         for (auto &p : s.blocks) {
@@ -212,9 +230,12 @@ public:
     // Two cold requests can share a prefix before either completes. All
     // writes are on the same per-card stream. Keep the shifted MTP boundary
     // private even if the last token lands at the very end of a page.
-    void fork_prefix(const session &src, session &dst) {
+    bool fork_prefix(const session &src, session &dst) {
         const int count = pages(src.pos);
         if (count < 1 || count > int(dst.blocks.size()) || dst.pos) throw nc_error{};
+        // A private tail must keep the same precision. If a concurrent
+        // request took the last such slot, prefill the follower independently.
+        if (src.blocks[count-1]->fp != dst.blocks[count-1]->fp) return false;
         for (int i = 0; i < count-1; ++i) {
             --dst.blocks[i]->active;
             dst.blocks[i] = src.blocks[i];
@@ -235,14 +256,24 @@ public:
         dst.next = src.next;
         dst.spans.clear();
         grow(dst, dst.pos);
+        return true;
     }
     void start(session &s, int reserve, bool allow_exact = true) {
+        // A saved page must reload into its original tier. Ignore a prefix
+        // that no longer fits alongside the active histories.
+        int room[2] = {slots(false), slots(true)};
+        for (auto &w : physical) if (auto p = w.lock()) room[p->fp] -= p->active > 0;
         auto best = cache.end();
         for (auto it = cache.begin(); it != cache.end(); ++it) {
             // A checkpoint holds the greedy next token, not a distribution.
             if (!allow_exact && it->keys.size() == s.keys.size()) continue;
             if (it->keys.size() > s.keys.size() || (best != cache.end() && it->keys.size() <= best->keys.size())) continue;
-            if (std::equal(it->keys.begin(), it->keys.end(), s.keys.begin())) best = it;
+            if (!std::equal(it->keys.begin(), it->keys.end(), s.keys.begin())) continue;
+            int need[2] = {};
+            for (auto &p : it->blocks) if (!p->active) ++need[p->fp];
+            const auto &tail = it->blocks.back();
+            if (tail->active) ++need[tail->fp]; // private writable tail
+            if (need[0] <= room[0] && need[1] <= room[1]) best = it;
         }
         if (best == cache.end()) {
             for (int c = 0; c < 3; ++c) {
@@ -258,7 +289,8 @@ public:
             cache.splice(cache.begin(), cache, best);
             for (auto &p : s.blocks) ++p->active;
             for (auto &p : s.blocks) if (p->id < 0) {
-                p->id = free_page();
+                p->id = free_page(p->fp);
+                if (p->id < 0) throw nc_error{};
                 physical[p->id] = p;
                 transfer(-1, p->id, p->host.data());
                 ++reloads;
@@ -274,8 +306,8 @@ public:
             if (fork && tail->active == 1) {
                 // At full capacity reclaim the stale suffix in place.
                 int pinned = 0;
-                for (auto &w : physical) if (auto p = w.lock()) pinned += p->active > 0;
-                if (pinned == int(physical.size())) {
+                for (auto &w : physical) if (auto p = w.lock()) pinned += p->active > 0 && p->fp == tail->fp;
+                if (pinned == slots(tail->fp)) {
                     cache.remove_if([&](const checkpoint &sn) {
                         return sn.keys.size() > size_t(s.pos) && sn.blocks[s.blocks.size()-1] == tail;
                     });
@@ -283,7 +315,7 @@ public:
                 }
             }
             if (fork) {
-                auto copy = allocate();
+                auto copy = allocate(tail->fp, false);
                 transfer(tail->id, copy->id, nullptr);
                 --tail->active;
                 tail = std::move(copy);

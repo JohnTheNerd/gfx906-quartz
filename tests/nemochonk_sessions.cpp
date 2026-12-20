@@ -173,8 +173,16 @@ static void pressure() {
         evict.start(synthetic(8,900+i),1);
         evict.wait();
     }
-    job cold;
-    cold.start(t,531); cold.wait();
+    // With mixed precision, a solo cold run would assign FP16 to pages
+    // originally held in Q8. Repeat the same pressure after eviction so the
+    // comparison tests restore correctness with identical cache precision.
+    job concurrent, cold;
+    const char *pool = std::getenv("QZ_NC_FP16_KV");
+    const bool mixed = pool && std::atoi(pool)>0 && std::atoi(pool)<16384;
+    if (mixed) concurrent.start(synthetic(7680,700),526);
+    cold.start(t,531);
+    if (mixed) concurrent.wait();
+    cold.wait();
     printf("cold resume agreement %ld of 531\n",
            std::mismatch(b.out.begin(),b.out.end(),cold.out.begin()).first-b.out.begin());
     assert(cold.stats.n_cached==0 && cold.out==b.out);
