@@ -1,32 +1,31 @@
 # Claude Code with Quartz
 
-`./run.sh` serves Anthropic Messages on port 5001 alongside the existing routes. The
-server loads one GGUF and reports `nemochonk-nano` by default. The launcher
-automatically enables Brave search when `~/.config/quartz/brave.key` is a
-readable, nonempty file. Set `QZ_BRAVE_API_KEY_FILE` to check a different path.
+The server serves Anthropic Messages alongside the existing routes. The NemoChonk
+preset uses the model ID `nemochonk-nano`; Brave search is off unless explicitly enabled.
 
 ## Start the server
 
 Keep two separate credentials. The Quartz key authenticates your clients. Only
 the server needs the Brave key. Store each key on the first line of its own
-private file, with permissions such as `chmod 600`. The launcher binds to all
-interfaces. **Without a Quartz key, anyone who can reach port 5001 can run
-inference and spend enabled search quota.** Use a trusted network or tunnel.
+private file, with permissions such as `chmod 600`.
 
-To start with automatic search detection, run
+Start the NemoChonk preset on its default loopback address:
 
 ```bash
 export QZ_API_KEY_FILE="$HOME/.config/quartz/server.key"
-./run.sh
+./run-nemochonk-tp3.sh /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
 ```
 
-Use `QZ_WEB_SEARCH=0 ./run.sh` to disable search even when the file is present.
+To expose it on another address, pass `--host` and `--port` explicitly. Without
+a Quartz key, anyone who can reach the server can run inference and spend enabled
+search quota. Brave additionally requires `QZ_WEB_SEARCH=1` and either
+`QZ_BRAVE_API_KEY_FILE` or `BRAVE_API_KEY`; no key file is discovered automatically.
 
 In a second terminal, point Claude Code at the server root. The client adds
 `/v1/messages` itself. Use the local Quartz credential here.
 
 ```bash
-export ANTHROPIC_BASE_URL=http://127.0.0.1:5001
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8090
 export ANTHROPIC_API_KEY="$(head -n 1 "$HOME/.config/quartz/server.key")"
 export ANTHROPIC_MODEL=nemochonk-nano
 export ANTHROPIC_DEFAULT_HAIKU_MODEL=nemochonk-nano
@@ -35,7 +34,7 @@ claude --model nemochonk-nano
 ```
 
 Select the model explicitly. Claude Code may warn about an unknown model and assume
-a 1M context. If you changed `QZ_MAX_CTX`, check the [Claude Code context window settings](https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id).
+a 1M context. If you changed `--max-ctx`, check the [Claude Code context window settings](https://code.claude.com/docs/en/model-config#correct-the-window-for-a-gateway-or-custom-model-id).
 Use normal mode for WebSearch. Claude Code 2.1.353 omitted the tool in a test with
 `--bare`. This is a local compatibility integration. Anthropic doesn't support
 routing Claude Code to third-party models through a gateway.

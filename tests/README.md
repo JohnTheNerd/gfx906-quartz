@@ -50,17 +50,18 @@ host reduction paths, dense and sparse attention, and recurrent snapshots for ea
 possible accepted prefix of a two- to four-row verification batch. No weights are needed.
 Set `QZ_TEST_REPEATS=20` on the test binary for a longer transfer stress test.
 
-With the local TP3 server idle on port 5001, run
+With the local TP3 server idle on port 8090, run
 `python3 tests/python/bench_nemochonk_tp3.py` to time four synthetic requests.
-This changes the prefix cache. Compare rows with zero cached tokens across fresh
-launches of `QZ_NC_MTP=0 ./run.sh` and `./run.sh`. For the original single-token
-path, use `QZ_NC_MTP=0 QZ_NC_FAST_DECODE=0 ./run.sh`.
+Set `QZ_TEST_URL` if the server uses a different address. This changes the prefix cache.
+Compare rows with zero cached tokens across fresh launches of the NemoChonk preset with
+`QZ_NC_MTP=0` and with its default settings. For the original single-token path, also set
+`QZ_NC_FAST_DECODE=0`.
 
 ### Pixtral on TP3
 
 - `python3 tests/python/smoke_projector.py` tests automatic projector selection without GPUs.
 - [pixtral_tp3.cpp](pixtral_tp3.cpp) includes commands to test a real projector independently of the language model. It checks finite outputs, the full 1540-pixel size, row separators and repeatability.
-- `python3 tests/python/smoke_pixtral.py` checks single and multiple images against the idle local MTP server on port 5001. It submits synthetic PNGs, changes the prefix cache and prints only counts and elapsed times.
+- `python3 tests/python/smoke_pixtral.py` checks single and multiple images against the idle local MTP server on port 8090 (or `QZ_TEST_URL`). It submits synthetic PNGs, changes the prefix cache and prints only counts and elapsed times.
 
 ### Performance profiling
 

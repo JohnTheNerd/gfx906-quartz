@@ -10,14 +10,15 @@ Every flag and environment variable, with its default.
 | `ROCM_PATH` | `/opt/rocm` | Where to look for `hipcc` when it is not on `PATH` |
 | `HIPCC` | `hipcc` from `PATH` | Compiler |
 
-`make -j1 tp3` builds the three-card NemoChonk library in `build/tp3`. The launcher
-`./run.sh` selects this build. These settings control TP3 prefill, decode and verification.
+`make -j1 tp3` builds the three-card NemoChonk library in `build/tp3`. The generic
+launcher selects it with `QZ_TP=3` or `--tp 3`; the NemoChonk preset does both automatically.
+These settings control TP3 prefill, decode and verification.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `QZ_NC_BASELINE` | `0` | [Diagnostic launcher profile](nemochonk-quality.md) for `run.sh`. Disable paging, prefix caches, token reuse, MTP, fast decode and packed verification. Explicit settings win. |
-| `QZ_NC_SAMPLING` | `1` via `run.sh`, otherwise `0` | Experimental TP3 target sampling. Honor temperature, top-k, top-p, min-p and seed. Set to zero for greedy decoding. |
-| `QZ_NC_NATIVE_TURNS` | `1` via `run.sh`, otherwise `0` | Let the Nano GGUF template group OpenAI chat history directly. Set to zero for older templates that require alternating roles. Anthropic Messages always uses native grouping. |
+| `QZ_NC_BASELINE` | `0` | [Diagnostic launcher profile](nemochonk-quality.md) for the NemoChonk preset. Disable paging, prefix caches, token reuse, MTP, fast decode and packed verification. Explicit settings win. |
+| `QZ_NC_SAMPLING` | `1` via the NemoChonk preset, otherwise `0` | Experimental TP3 target sampling. Honor temperature, top-k, top-p, min-p and seed. Set to zero for greedy decoding. |
+| `QZ_NC_NATIVE_TURNS` | `1` via the NemoChonk preset, otherwise `0` | Let the Nano GGUF template group OpenAI chat history directly. Set to zero for older templates that require alternating roles. Anthropic Messages always uses native grouping. |
 | `QZ_NC_BATCH` | `5` | Maximum streams in the [TP3 page pool](nemochonk-sessions.md), from 1 to 5. Use 1 for solo decode with multi-session prefix caching. |
 | `QZ_NC_CACHE_MIB` | `4096` | Budget for TP3 host checkpoint and spilled page data, in MiB. Allocated on demand and capped at 4096. Zero disables retained checkpoints. |
 | `QZ_NC_MTP` | unset | With one ready stream, adapt from one to three proposals, capped at two after 8192 tokens. Use 1, 2 or 3 for fixed depth. Zero skips loading the extra block and its cache. |
@@ -44,7 +45,7 @@ stay bit-equal to each other. A build rather than a switch so the f16 build's ke
 | `--model` | required | Target GGUF |
 | `--drafter` | unset | Draft GGUF: DSpine for Qwen3.8, DSpark for Inkling, DFlash2 for Qwen4 (`--dspine` is an alias) |
 | `--check-drafter` | off | Validate the Qwen4 target and DFlash2 draft GGUF from `--model` and `--drafter`, then exit before GPU setup. Exit code 0 means the files passed preflight. |
-| `--mmproj` | auto on TP3, otherwise unset | TP3 looks for the matching NemoChonk BF16 Pixtral GGUF next to the MXFP4 model, then in `~/models`. Set `QZ_MMPROJ` for `run.sh` to a path or `0` to disable vision. Other models use an explicit projector path. |
+| `--mmproj` | auto on TP3, otherwise unset | TP3 looks for the matching NemoChonk BF16 Pixtral GGUF next to the MXFP4 model, then in `~/models`. Set `QZ_MMPROJ` for the NemoChonk preset to a path or `0` to disable vision. Other models use an explicit projector path. |
 | `--lib` | `build/bin/libquartz.so` | The three- and four-card builds use `build/tp3/libquartz.so` and `build/tp4/libquartz.so` respectively. |
 | `--tp` | `2` (or `QZ_TP`) | Cards in tensor parallel include `2`, `3` (NemoChonk only) and `4` (experimental; needs `make tp4` and P2P on every pair, no `--mmproj`). Qwen4 runs 4 cards as two TP2 pairs in a pipeline (cards 0,1 layers 0-19, cards 2,3 layers 20-39 + head + MTP), plain or MTP only (no `--drafter`); not yet validated on four physical GPUs |
 | `--host`, `--port` | `127.0.0.1`, `8090` | Bind address; with a key set (`QZ_API_KEY_FILE` below) every endpoint but `/health` asks for it |
@@ -63,9 +64,9 @@ variable is on for any value but `0`.
 |---|---|---|
 | `QZ_API_KEY_FILE` | unset | Path of a file holding one access key (`chmod 600`). Once a key is set, every endpoint but `/health` and `/v1/health` answers 401 unless the request carries `Authorization: Bearer <key>` (or `X-API-Key`). The file is the shape a key on a shared machine should take: it can be readable by no one else, while an environment is readable through `/proc` by whoever can read the process |
 | `QZ_API_KEY` | unset | The key itself, for a test; `QZ_API_KEY_FILE` wins when both are set. Neither set: the server answers unauthenticated, as it always did, and the start-up line says `no key` |
-| `QZ_MODEL_ID` | `nemochonk-nano` via `./run.sh`, otherwise unset | Overrides the model ID in `/v1/models`, completion responses and `/stats`. The GGUF path and metadata stay unchanged. |
-| `QZ_WEB_SEARCH` | auto via `./run.sh`, otherwise off | The launcher enables [Brave search for Anthropic Messages](anthropic.md) and the loopback search API when the key file is readable and nonempty. Set to `0` to disable. |
-| `QZ_BRAVE_API_KEY_FILE` | `./run.sh` checks `~/.config/quartz/brave.key` | First line holds the Brave key. Takes precedence over `BRAVE_API_KEY`. |
+| `QZ_MODEL_ID` | `nemochonk-nano` via the NemoChonk preset, otherwise unset | Overrides the model ID in `/v1/models`, completion responses and `/stats`. The GGUF path and metadata stay unchanged. |
+| `QZ_WEB_SEARCH` | off | Explicitly enables [Brave search for Anthropic Messages](anthropic.md) and the loopback search API when a key is configured. The launcher never enables it automatically. |
+| `QZ_BRAVE_API_KEY_FILE` | unset | First line holds the Brave key. Takes precedence over `BRAVE_API_KEY`; no default home-directory file is read. |
 | `QZ_SEARCH_PROVIDER` | `brave` | Brave is the only supported provider. |
 | `QZ_SEARCH_PORT` | `5002` | Search API on 127.0.0.1. Set to 0 to disable the separate listener while keeping search in Messages. |
 | `QZ_SEARCH_MAX_USES` | `8` | Maximum search attempts per turn, 1 to 100. |
@@ -74,7 +75,7 @@ variable is on for any value but `0`.
 | `QZ_SEARCH_CONTEXT` | off | Use Brave LLM Context for Messages instead of Web Search. |
 | `QZ_FORCE_GREEDY` | off | The server decodes every request greedily, ignoring its sampling fields (for A/B runs of clients that always sample) |
 | `QZ_DEVICES` | `0,1` | The cards to use, as HIP ordinals: two, or four with `QZ_TP=4` (`0,1,2,3`). On a machine with other GPUs the server first hides the non-gfx906 cards, so ordinals count gfx906 cards only |
-| `QZ_TP` | `2` | Card count, `2` or `4`; the library must be built for it (`make tp4` for 4). The server's `--tp` sets it |
+| `QZ_TP` | `2` | Card count, `2`, `3` or `4`; the launcher builds and selects the matching library (`make`, `make tp3`, or `make tp4`). An explicit `--tp` takes precedence. |
 | `QZ_LINK` | `auto` | How the two cards reach each other (four cards: P2P only): `auto` takes a peer pair when there is one and pinned host memory otherwise; `p2p` refuses unless the pair has peer access; `host` forces host memory and never enables peer access. Same kernels and same greedy output either way, slower over host memory |
 | `QZ_NO_PREFLIGHT` | off | Load even when the memory check says the context does not fit |
 | `QZ_NO_GRAPHS` | off | Keep the drafter (Qwen DSpine / Inkling DSpark) on direct launches even when the graph check passed and the link is p2p; the captured round's fallback path |

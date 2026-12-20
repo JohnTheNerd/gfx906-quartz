@@ -7,17 +7,18 @@ results in their original order. Keep private request JSON outside the repositor
 
 ## Compare launches
 
-The launcher enables sampling and native chat history by default, including
+The NemoChonk preset enables sampling and native chat history by default, including
 in baseline mode. Set either switch to zero to isolate its effect.
 With the GPUs free, run one configuration at a time. Repeat the same OpenAI
 chat in a new conversation. Keep the client, prompt, tools, reasoning effort,
-and output budget constant.
+and output budget constant. Replace `$MODEL` with the model GGUF path:
 
 ```bash
-./run.sh
-QZ_NC_BASELINE=1 ./run.sh
-QZ_NC_BASELINE=1 QZ_NC_SAMPLING=0 ./run.sh
-QZ_NC_BASELINE=1 QZ_NC_NATIVE_TURNS=0 ./run.sh
+MODEL=/path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+./run-nemochonk-tp3.sh "$MODEL"
+QZ_NC_BASELINE=1 ./run-nemochonk-tp3.sh "$MODEL"
+QZ_NC_BASELINE=1 QZ_NC_SAMPLING=0 ./run-nemochonk-tp3.sh "$MODEL"
+QZ_NC_BASELINE=1 QZ_NC_NATIVE_TURNS=0 ./run-nemochonk-tp3.sh "$MODEL"
 ```
 
 The baseline runs one sequence through the older contiguous path. It disables

@@ -15,7 +15,7 @@ Inkling and Qwen4.
 | `POST` | `/v1/messages` | Anthropic Messages, including `?beta=true`, client tools, SSE and optional Brave search |
 | `POST` | `/v1/messages/count_tokens` | Count the rendered local prompt without generation |
 | `GET` | `/v1/models/{id}` | Anthropic model details with the `anthropic-version` header |
-| `GET` | `/v1/models` | The loaded model's ID from `QZ_MODEL_ID` (`nemochonk-nano` via `./run.sh`), falling back to `quartz-<general.name>` (slugged) |
+| `GET` | `/v1/models` | The loaded model's ID from `QZ_MODEL_ID` (`nemochonk-nano` via the NemoChonk preset), falling back to `quartz-<general.name>` (slugged) |
 | `GET` | `/health`, `/v1/health` | Liveness |
 | `GET` | `/stats` | The monitor: model, the run label, in-flight, live rates, the context window's fill, last request, totals, cards, host |
 | `GET` | `/`, `/static/<file>` | The web UI, from `quartz/server/web/` |
@@ -82,7 +82,7 @@ rather than a guess.
 |:---|:---|
 | `messages`, `prompt` | Chat messages, or text / token ids for `/v1/completions` |
 | `max_tokens`, `max_completion_tokens` | Both endpoints use the first non-null value from `max_completion_tokens`, `max_tokens`, then `QZ_MAX_OUTPUT`. Otherwise the full remaining context is available. Requests with zero or negative limits return 400. The remaining context always bounds output. |
-| `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling. `temperature 0` or `top_k 1` selects greedy decoding. Otherwise `top_k` must be 1..64. For NemoChonk TP3, `run.sh` enables [`QZ_NC_SAMPLING=1`](nemochonk-quality.md) by default. Direct server launches default to greedy. |
+| `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling. `temperature 0` or `top_k 1` selects greedy decoding. Otherwise `top_k` must be 1..64. The NemoChonk preset enables [`QZ_NC_SAMPLING=1`](nemochonk-quality.md) by default. Direct server launches default to greedy. |
 | `stop` | String or list of strings |
 | `stream` | Server-sent events, OpenAI format |
 | `tools` | Rendered by the chat template; calls come back as `tool_calls`, without `tools` the call text stays in `content` |

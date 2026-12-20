@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Usage: ./run.sh /path/to/model.gguf [quartz_server.py options]
 #        QZ_MODEL=/path/to/model.gguf ./run.sh [quartz_server.py options]
-# QZ_TP selects the build (2 by default, 3 for tp3, 4 for tp4).
+# QZ_TP or --tp selects the build and server mode (2 by default, 3 for tp3, 4 for tp4).
 set -euo pipefail
 cd "$(dirname "$0")"
 
-if [[ $# -gt 0 ]]; then
+model=${QZ_MODEL:-}
+# A positional model is optional when QZ_MODEL is set; options may come first then.
+if [[ $# -gt 0 && $1 != --* ]]; then
     model=$1
     shift
-else
-    model=${QZ_MODEL:-}
 fi
 if [[ -z $model ]]; then
     echo "Usage: $0 /path/to/model.gguf [server options] (or set QZ_MODEL)" >&2
@@ -34,11 +34,24 @@ if ! "$python" -c 'import jinja2' 2>/dev/null; then
     "$python" -m pip install jinja2
 fi
 
-case ${QZ_TP:-2} in
+tp=${QZ_TP:-2}
+for arg in "$@"; do
+    case $arg in
+        --tp=*) tp=${arg#--tp=} ;;
+    esac
+done
+previous=
+for arg in "$@"; do
+    if [[ $previous == --tp ]]; then
+        tp=$arg
+    fi
+    previous=$arg
+done
+case $tp in
     2) make -s -j1 ;;
     3) make -s -j1 tp3 ;;
     4) make -s -j1 tp4 ;;
-    *) echo "QZ_TP must be 2, 3 or 4 (got ${QZ_TP:-2})" >&2; exit 2 ;;
+    *) echo "TP must be 2, 3 or 4 (got $tp)" >&2; exit 2 ;;
 esac
 
 exec "$python" quartz/server/quartz_server.py --model "$model" "$@"

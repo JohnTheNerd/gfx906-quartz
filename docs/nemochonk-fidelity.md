@@ -5,7 +5,7 @@ Measured on three MI50s with the local Nano 95B-A7B Preview MXFP4 GGUF, ROCm
 To opt back into fused FP16 prefill, use
 
 ```bash
-QZ_NC_ROUTER_F32=0 ./run.sh
+QZ_NC_ROUTER_F32=0 ./run-nemochonk-tp3.sh /path/to/model.gguf
 ```
 
 The default path uses rocBLAS SGEMM

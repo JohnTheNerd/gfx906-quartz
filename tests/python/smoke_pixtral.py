@@ -1,10 +1,13 @@
 """Exercise the local TP3 chat endpoint with synthetic PNGs. Print only stats."""
 import base64
 import json
+import os
 import struct
 import time
 import urllib.request
 import zlib
+
+BASE_URL = os.environ.get("QZ_TEST_URL", "http://127.0.0.1:8090").rstrip("/")
 
 
 def png_part(rgb, size):
@@ -20,7 +23,7 @@ def png_part(rgb, size):
 
 def request(path, body=None):
     data = json.dumps(body).encode() if body else None
-    req = urllib.request.Request("http://127.0.0.1:5001" + path, data,
+    req = urllib.request.Request(BASE_URL + path, data,
                                  {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=180) as response:
         return json.load(response)

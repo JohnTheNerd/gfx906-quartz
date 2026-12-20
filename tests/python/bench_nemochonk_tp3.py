@@ -1,11 +1,14 @@
 """Time synthetic requests on the local TP3 server. Prints counts and rates only."""
 import json
+import os
 import urllib.request
+
+BASE_URL = os.environ.get("QZ_TEST_URL", "http://127.0.0.1:8090").rstrip("/")
 
 
 def request(path, body=None):
     data = json.dumps(body).encode() if body else None
-    req = urllib.request.Request("http://127.0.0.1:5001" + path, data,
+    req = urllib.request.Request(BASE_URL + path, data,
                                  {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=240) as response:
         return json.load(response)

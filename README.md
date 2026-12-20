@@ -29,14 +29,34 @@ The default build uses two cards. Experimental builds support three cards for Ne
 
 ### NemoChonk Nano 95B-A7B Preview · MXFP4
 
-Use `./run.sh /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` on three 32 GB gfx906 cards.
-Without an argument the launcher checks `~/models` first, then `/mnt/models/gguf`.
-It builds `make -j1 tp3` and serves **0.0.0.0:5001**. Anyone who can reach the port can use it
-unless you configure `QZ_API_KEY_FILE`. Set `PYTHON` to a Python 3 interpreter with Jinja2.
+On three 32 GB gfx906 cards, use the TP3 preset:
+
+```bash
+./run-nemochonk-tp3.sh /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+```
+
+The preset creates a repository-local `.venv` when needed, installs Jinja2, builds TP3,
+and starts the server on **127.0.0.1:8090**. Pass `--host` or `--port` to the preset for
+a different address, and set `QZ_API_KEY_FILE` before exposing it beyond your machine.
+`QZ_LINK=host` is the default for systems without peer access; set `QZ_LINK=auto` to
+probe peer access instead.
+
+The generic launcher accepts a model argument or `QZ_MODEL` and forwards additional
+server options:
+
+```bash
+./run.sh /path/to/model.gguf --tp 3 --host 127.0.0.1 --port 8090
+# or: QZ_MODEL=/path/to/model.gguf QZ_TP=3 ./run.sh
+```
+
+`run.sh` uses `PYTHON` when explicitly set, otherwise a repository-local `.venv`.
+It does not discover another project's virtualenv, choose a model, enable Brave,
+or expose a network port by itself. See [configuration](docs/configuration.md).
 
 **Image input** loads automatically when `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf`
-is beside the model or in `~/models`. Override discovery with `QZ_MMPROJ=/path/to/projector.gguf ./run.sh`
-or start text-only with `QZ_MMPROJ=0 ./run.sh`. Check `model.vision` on `/stats` after startup.
+is beside the model or in `~/models`. Override discovery with
+`QZ_MMPROJ=/path/to/projector.gguf ./run-nemochonk-tp3.sh` or start text-only with
+`QZ_MMPROJ=0 ./run-nemochonk-tp3.sh`. Check `model.vision` on `/stats` after startup.
 Send base64 data URLs as `image_url` parts in chat requests.
 
 The three cards hold 5, 13 and 12 consecutive Pixtral layers. Only the image activations
@@ -47,7 +67,7 @@ The active request also uses up to 36.1 MiB per full-size image on each GPU.
 These GPU buffers stay allocated for reuse.
 
 The TP3 build splits the 16 query heads into 6/5/5 and each expert's 4096 channels into
-1408/1344/1344. The launcher defaults to `QZ_LINK=host`
+1408/1344/1344. The preset defaults to `QZ_LINK=host`
 for systems without peer access and `QZ_MAX_CTX=1048576`. A 512-token prefill chunk limits the
 pinned prefill buffers to 18 MiB across all three GPUs. Use `QZ_DEVICES=2,0,1` to change
 card order. The first card holds the larger shard. The second card sums the prefill vectors and broadcasts the result.
@@ -69,14 +89,14 @@ matching greedy prefix and restores the recurrent state at the first mismatch. T
 server reports `mtp` and tokens per round in the request summary. Check `model.mtp`
 in `/stats` to see whether the drafter is available.
 
-Use `QZ_NC_MTP=0 ./run.sh` for ordinary greedy decode and lower VRAM use. Set
+Use `QZ_NC_MTP=0 ./run-nemochonk-tp3.sh` for ordinary greedy decode and lower VRAM use. Set
 `QZ_NC_MTP` to `1`, `2` or `3` for a fixed draft depth, or leave it unset to adapt.
 The draft vocabulary projection uses a Q8 copy. Verification uses the original weights.
 
 On TP3, verification converts each 3,072-wide input row once for large FP16 projections.
 The recurrent mixer shares a single conversion and GPU launch across its query, key,
 value and gate projections. These operations reuse the existing prefill scratch buffer.
-Use `QZ_NC_PACKED=0 ./run.sh` to compare against the previous projection and prompt
+Use `QZ_NC_PACKED=0 ./run-nemochonk-tp3.sh` to compare against the previous projection and prompt
 tail paths. See [measurements and tests](docs/nemochonk-profile.md).
 
 During decode the cards exchange small vectors through two alternating
@@ -86,7 +106,7 @@ to use the same synchronization as prefill, or `QZ_NC_FAST_DECODE=0` to disable 
 The MTP layer maintains its own key and value cache during prompt processing.
 
 By default, generation can use the remaining context until a stop condition is reached.
-Set `QZ_MAX_OUTPUT=65536 ./run.sh` for an optional default. Client limits take precedence.
+Set `QZ_MAX_OUTPUT=65536 ./run-nemochonk-tp3.sh` for an optional default. Client limits take precedence.
 Leave the web UI's `max_tokens` field blank to use the server default.
 
 To check transfers and compare decode attention against the original without loading weights,
